@@ -75,8 +75,11 @@ enum WebDAVSyncService {
                 throw SyncError.message("WebDAV 写入返回 409，尝试创建远程父目录后仍失败。请检查远程路径是否正确、父目录是否可创建，以及服务商是否要求使用专用 WebDAV 根地址。原始错误：\(retryError.localizedDescription)")
             }
         }
-        try await apply(merged, context: context)
-        try context.save()
+        do { try await apply(merged, context: context) }
+        catch {
+            context.rollback()
+            throw error
+        }
         return merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
     }
 
@@ -138,13 +141,27 @@ enum WebDAVSyncService {
             }
         }
         let preferences = local.preferences.updatedAt >= remote.preferences.updatedAt ? local.preferences : remote.preferences
-        var pdfs = remote.pdfs; for (name, file) in local.pdfs { pdfs[name] = file }
+        var pdfs: [String: String] = [:]
+        for drug in drugs {
+            guard let filename = drug.pdfFilename else { continue }
+            let localDrug = local.drugs.first { $0.id == drug.id }
+            let remoteDrug = remote.drugs.first { $0.id == drug.id }
+            let remoteIsNewer: Bool
+            if let localDrug, let remoteDrug { remoteIsNewer = remoteDrug.updatedAt > localDrug.updatedAt }
+            else { remoteIsNewer = localDrug == nil && remoteDrug != nil }
+            let source = remoteIsNewer ? remote : local
+            if let file = source.pdfs[filename] ?? local.pdfs[filename] ?? remote.pdfs[filename] {
+                pdfs[filename] = file
+            }
+        }
         let referenced = Set(drugs.filter { $0.deletedAt == nil }.compactMap(\.pdfFilename))
         pdfs = pdfs.filter { referenced.contains($0.key) }
         return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: drugs, schedules: schedules, logs: logs, preferences: preferences, pdfs: pdfs)
     }
 
     private static func apply(_ package: SyncPackage, context: ModelContext) async throws {
+        var filesToDelete: [String] = []
+        var filesCreated: [String] = []
         let currentDrugs = try context.fetch(FetchDescriptor<LocalDrug>())
         for item in package.drugs {
             if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
@@ -155,8 +172,7 @@ enum WebDAVSyncService {
                 drug.updatedAt = item.updatedAt
                 drug.instructionPDFURL = nil
                 if drug.modelContext == nil { context.insert(drug) }
-                try context.save()
-                if let path { try FileManager.default.removeItem(atPath: path) }
+                if let path { filesToDelete.append(path) }
                 continue
             }
             if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
@@ -164,8 +180,13 @@ enum WebDAVSyncService {
             if let filename = item.pdfFilename, let encoded = package.pdfs[filename], let data = Data(base64Encoded: encoded) {
                 let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DrugInstructions", isDirectory: true)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let url = directory.appendingPathComponent(URL(fileURLWithPath: filename).lastPathComponent)
-                try data.write(to: url, options: .atomic); pdfPath = url.path
+                let leaf = URL(fileURLWithPath: filename).lastPathComponent
+                let url = directory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
+                try data.write(to: url, options: .atomic)
+                filesCreated.append(url.path)
+                pdfPath = url.path
+            } else if let current = currentDrugs.first(where: { $0.id == item.id }) {
+                pdfPath = current.instructionPDFURL
             } else { pdfPath = nil }
             let values = (name: item.name, trade: item.tradeName, approval: item.approvalNumber, company: item.companyCN,
                 companyEN: item.companyEN, mah: item.mahCN, mahEN: item.mahEN, form: item.dosageForm, specification: item.specification,
@@ -177,7 +198,7 @@ enum WebDAVSyncService {
                 drug.specification = values.specification; drug.drugCode = values.code; drug.drugCodeRemark = values.remark
                 drug.halflifeHours = values.half; drug.tmaxHours = values.peak; drug.instructionPDFURL = values.pdf; drug.updatedAt = values.date
                 drug.deletedAt = nil
-                if let previousPDFPath, previousPDFPath != values.pdf { try FileManager.default.removeItem(atPath: previousPDFPath) }
+                if let previousPDFPath, previousPDFPath != values.pdf { filesToDelete.append(previousPDFPath) }
             } else {
                 context.insert(LocalDrug(id: item.id, name: values.name, tradeName: values.trade, approvalNumber: values.approval,
                     companyCN: values.company, companyEN: values.companyEN, mahCN: values.mah, mahEN: values.mahEN, dosageForm: values.form,
@@ -227,7 +248,14 @@ enum WebDAVSyncService {
         } else if preferences == nil {
             context.insert(LocalPreferences(notificationsEnabled: package.preferences.notificationsEnabled, remindersSyncEnabled: package.preferences.remindersSyncEnabled, updatedAt: package.preferences.updatedAt))
         }
-        try await ReminderService.refresh(context: context)
+        do { try context.save() }
+        catch {
+            context.rollback()
+            for path in filesCreated { try? FileManager.default.removeItem(atPath: path) }
+            throw error
+        }
+        for path in Set(filesToDelete) { try? FileManager.default.removeItem(atPath: path) }
+        try? await ReminderService.refresh(context: context)
     }
 
     private static func resourceURL(base: URL, path: String) throws -> URL {

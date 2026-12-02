@@ -689,12 +689,21 @@ struct DrugDetailView: View {
                     isUploading = true
                     let destination = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DrugInstructions", isDirectory: true)
                     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-                    let localURL = destination.appendingPathComponent("\(drug.id)-\(url.lastPathComponent)")
-                    try Data(contentsOf: url).write(to: localURL, options: .atomic)
                     guard let localDrug = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == drug.id }) else { throw APIError.server("药品已不存在") }
+                    let localURL = destination.appendingPathComponent("\(drug.id)-\(UUID().uuidString)-\(url.lastPathComponent)")
+                    let data = try Data(contentsOf: url)
+                    try data.write(to: localURL, options: .atomic)
+                    let oldPDFPath = localDrug.instructionPDFURL
                     localDrug.instructionPDFURL = localURL.path
                     localDrug.updatedAt = .now
-                    try modelContext.save()
+                    do { try modelContext.save() }
+                    catch {
+                        modelContext.rollback()
+                        try? FileManager.default.removeItem(at: localURL)
+                        throw error
+                    }
+                    drug.instructionPDFURL = localURL.path
+                    if let oldPDFPath, oldPDFPath != localURL.path { try? FileManager.default.removeItem(atPath: oldPDFPath) }
                     onChange()
                 } catch { self.error = error.localizedDescription }
                 isUploading = false
@@ -1030,7 +1039,7 @@ struct SyncSettingsView: View {
                 TextField("用户名", text: $webDAVUsername)
                 SecureField("密码 / 应用专用密码", text: $webDAVPassword)
                 TextField("远程文件路径", text: $remotePath)
-                Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、设置及说明书 PDF。")
+                Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、部分设置及说明书 PDF；病例不会同步。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 WebDAV 设置") { saveWebDAV() }
                 Button { Task { await syncWebDAV() } } label: {
