@@ -426,9 +426,8 @@ struct ConcentrationView: View {
     @Query private var intakeLogs: [LocalIntakeLog]
     @Query private var schedules: [LocalSchedule]
     @State private var selectedDrugID: Int?
+    @State private var windowHours = 24.0
     @State private var error: String?
-    @State private var deepSeekAnalysis: String?
-    @State private var isAnalyzing = false
 
     private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
     private var selectedDrug: Drug? { drugs.first { $0.id == selectedDrugID } ?? drugs.first }
@@ -451,7 +450,7 @@ struct ConcentrationView: View {
         }
         let result = ConcentrationModel.curve(doses: doses.map {
             ConcentrationModel.Dose(hour: $0.date.timeIntervalSince(now) / 3600, amount: $0.amount)
-        }, halfLife: halfLife, tmax: tmax)
+        }, halfLife: halfLife, tmax: tmax, windowHours: windowHours)
         guard !result.incompatibleUnits else {
             return ([], 0, "服药记录的剂量单位无法统一，请核对质量、体积或片数单位。")
         }
@@ -478,6 +477,9 @@ struct ConcentrationView: View {
                     Picker("药品", selection: Binding(get: { selectedDrug?.id }, set: { selectedDrugID = $0 })) {
                         ForEach(drugs) { drug in Text(drug.displayName).tag(Optional(drug.id)) }
                     }
+                    Stepper(value: $windowHours, in: 1...168, step: 1) {
+                        LabeledContent("显示范围（当前时间前后）", value: "各 \(Int(windowHours)) 小时")
+                    }
                     if let warning = result.warning { Text(warning).foregroundStyle(.orange) }
                      if !result.points.isEmpty {
                         Chart(result.points, id: \.hour) { point in
@@ -490,13 +492,8 @@ struct ConcentrationView: View {
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
                         LabeledContent("达峰时间", value: "\((selectedDrug?.tmaxHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
                         LabeledContent("半衰期", value: "\((selectedDrug?.halflifeHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
-                         Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；包含 24 小时前仍在体内的药量。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
-                             .font(.caption).foregroundStyle(.secondary)
-                         Button {
-                             Task { await analyzeCurve(result.points) }
-                         } label: { if isAnalyzing { ProgressView() } else { Label("DeepSeek 分析曲线", systemImage: "sparkles") } }
-                         .disabled(isAnalyzing)
-                         if let deepSeekAnalysis { Text(deepSeekAnalysis).font(.callout) }
+                          Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；显示范围外仍有可见贡献的记录也会纳入。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
+                              .font(.caption).foregroundStyle(.secondary)
                      } else {
                          ContentUnavailableView("暂无可绘制服药记录", systemImage: "chart.xyaxis.line", description: Text(result.warning ?? "选择有达峰时间、半衰期且已有服药打卡的药品。剂量需可解析，例如 1 片或 10 mg。"))
                      }
@@ -509,18 +506,6 @@ struct ConcentrationView: View {
         }
     }
 
-    private func analyzeCurve(_ points: [(hour: Double, level: Double)]) async {
-        guard let drug = selectedDrug else { return }
-        isAnalyzing = true; defer { isAnalyzing = false }
-        do {
-            let key = CredentialVault.load(account: "deepseek-api-key")
-            let summary = stride(from: 0, to: points.count, by: max(1, points.count / 24)).map { index in
-                String(format: "%.2f,%.3f", points[index].hour, points[index].level)
-            }.joined(separator: "; ")
-            deepSeekAnalysis = try await DeepSeekService.request(
-                prompt: "请用简体中文解释以下药物浓度相对估算曲线，指出趋势和限制，不提供剂量调整或治疗建议。药品：\(drug.displayName)，剂型：\(drug.dosageForm ?? "未知")，半衰期：\(drug.halflifeHours ?? 0)小时，达峰：\(drug.tmaxHours ?? 0)小时。采样点(小时,相对值)：\(summary)", apiKey: key)
-        } catch { deepSeekAnalysis = error.localizedDescription }
-    }
 }
 
 struct DrugLibraryView: View {

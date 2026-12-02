@@ -47,10 +47,11 @@ enum ConcentrationModel {
         let incompatibleUnits: Bool
     }
 
-    static func curve(doses: [Dose], halfLife: Double, tmax: Double) -> Curve {
+    static func curve(doses: [Dose], halfLife: Double, tmax: Double, windowHours: Double = 24) -> Curve {
         guard halfLife.isFinite, halfLife > 0, tmax.isFinite, tmax > 0 else {
             return Curve(points: [], count: 0, excluded: doses.count, incompatibleUnits: false)
         }
+        let windowHours = min(max(windowHours.isFinite ? windowHours : 24, 1), 168)
         let elimination = log(2) / halfLife
         let absorption = absorptionRate(elimination: elimination, tmax: tmax)
         let peak = profile(time: tmax, elimination: elimination, absorption: absorption)
@@ -58,9 +59,9 @@ enum ConcentrationModel {
         // Retain doses contributing at least one millionth of their own peak in this window.
         let relevant = doses.filter { dose in
             guard dose.hour.isFinite, dose.amount.value.isFinite, dose.amount.value > 0,
-                  dose.hour <= 24, dose.hour + tmax >= -24 else { return false }
-            let left = max(0, -24 - dose.hour)
-            let right = min(24, 24 - dose.hour)
+                  dose.hour <= windowHours, dose.hour + tmax >= -windowHours else { return false }
+            let left = max(0, -windowHours - dose.hour)
+            let right = min(windowHours, windowHours - dose.hour)
             let candidates = [left, right, min(right, max(left, tmax))]
             let visibility = candidates.map { profile(time: $0, elimination: elimination, absorption: absorption) / peak }.max() ?? 0
             return visibility.isFinite && visibility >= 1e-6
@@ -70,19 +71,20 @@ enum ConcentrationModel {
             return Curve(points: [], count: relevant.count, excluded: excluded, incompatibleUnits: true)
         }
         guard !relevant.isEmpty else { return Curve(points: [], count: 0, excluded: excluded, incompatibleUnits: false) }
-        var hours = Set((0...192).map { -24 + Double($0) / 4 })
+        let sampleCount = Int(windowHours * 4)
+        var hours = Set((0...sampleCount * 2).map { -windowHours + Double($0) / 4 })
         for dose in relevant {
             // Sample the rise and decay around every dose, including the exact peak.
             let scale = min(tmax, 1 / min(elimination, absorption))
             for index in 0...32 {
                 let hour = dose.hour + tmax * Double(index) / 32
-                if (-24...24).contains(hour) { hours.insert(hour) }
+                if (-windowHours...windowHours).contains(hour) { hours.insert(hour) }
             }
             var delta = scale / 16
             for _ in 0..<256 {
                 let hour = dose.hour + tmax + delta
-                if hour > 24 { break }
-                if hour >= -24 { hours.insert(hour) }
+                if hour > windowHours { break }
+                if hour >= -windowHours { hours.insert(hour) }
                 delta *= 1.25
             }
         }
