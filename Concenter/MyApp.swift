@@ -1,0 +1,60 @@
+import SwiftUI
+import SwiftData
+
+@main struct MyApp: App {
+    @State private var container: ModelContainer?
+    @State private var startupError: String?
+    @State private var showingResetConfirmation = false
+
+    init() {
+        _container = State(initialValue: nil)
+        _startupError = State(initialValue: nil)
+        openStore()
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            if let container {
+                ContentView().modelContainer(container)
+            } else {
+                VStack(spacing: 16) {
+                    ContentUnavailableView("无法打开本机数据", systemImage: "externaldrive.badge.exclamationmark",
+                        description: Text("Concenter 无法载入本机数据库。数据未被自动删除。错误：\(startupError ?? "未知错误")"))
+                    Button("重试打开数据库") { openStore() }.buttonStyle(.bordered)
+                    Button("清除本机数据并重新开始", role: .destructive) { showingResetConfirmation = true }
+                        .confirmationDialog("确定清除本机数据？", isPresented: $showingResetConfirmation, titleVisibility: .visible) {
+                            Button("清除并重新开始", role: .destructive) { resetStore() }
+                        } message: { Text("此操作会删除本机药品、提醒、打卡和病例记录，且无法撤销。WebDAV 数据不受影响。") }
+                }
+            }
+        }
+    }
+
+    private func openStore() {
+        let schema = Schema([LocalDrug.self, LocalSchedule.self, LocalIntakeLog.self, LocalPreferences.self, LocalCaseRecord.self])
+        let configuration = ModelConfiguration("ConcenterLocal", schema: schema)
+        do {
+            let store = try ModelContainer(for: schema, configurations: [configuration])
+            let context = ModelContext(store)
+            let preferences = try context.fetch(FetchDescriptor<LocalPreferences>())
+            var didClearLegacyPasswords = false
+            for item in preferences where !item.webDAVPassword.isEmpty {
+                item.webDAVPassword = ""
+                didClearLegacyPasswords = true
+            }
+            if didClearLegacyPasswords { try context.save() }
+            container = store
+            startupError = nil
+        } catch { startupError = error.localizedDescription }
+    }
+
+    private func resetStore() {
+        let base = URL.applicationSupportDirectory
+        for suffix in ["", "-wal", "-shm"] {
+            let url = base.appending(path: "ConcenterLocal.store\(suffix)")
+            do { if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) } }
+            catch { startupError = "无法清除本机数据库：\(error.localizedDescription)"; return }
+        }
+        openStore()
+    }
+}

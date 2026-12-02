@@ -1,0 +1,414 @@
+import Foundation
+import SwiftData
+import EventKit
+import Security
+
+struct WebDAVConfig {
+    var baseURL: String
+    var username: String
+    var password: String
+    var remotePath: String
+}
+
+struct SyncDrug: Codable {
+    var id: Int; var name: String; var tradeName: String?; var approvalNumber: String?
+    var companyCN: String?; var companyEN: String?; var mahCN: String?; var mahEN: String?
+    var dosageForm: String?; var specification: String?; var drugCode: String?; var drugCodeRemark: String?
+    var halflifeHours: Double?; var tmaxHours: Double?; var pdfFilename: String?; var updatedAt: Date
+    var deletedAt: Date? = nil
+}
+struct SyncSchedule: Codable {
+    var id: Int; var drugID: Int?; var drugName: String; var specification: String; var dosage: String
+    var reminderTime: String; var weekdays: String; var icon: String; var isArchived: Bool
+    var notificationEnabled: Bool; var startDate: String?; var endDate: String?; var updatedAt: Date
+    var deletedAt: Date? = nil
+}
+struct SyncLog: Codable {
+    var id: UUID; var scheduleID: Int; var actualTime: String; var status: String; var updatedAt: Date
+    var drugID: Int? = nil
+    var dosage: String? = nil
+    var snapshotInferred: Bool? = nil
+}
+struct SyncPreferences: Codable {
+    var notificationsEnabled: Bool; var remindersSyncEnabled: Bool; var updatedAt: Date
+}
+struct SyncPackage: Codable {
+    var formatVersion: Int
+    var exportedAt: Date
+    var drugs: [SyncDrug]
+    var schedules: [SyncSchedule]
+    var logs: [SyncLog]
+    var preferences: SyncPreferences
+    var pdfs: [String: String]
+}
+
+enum WebDAVSyncService {
+    static func synchronize(context: ModelContext, config: WebDAVConfig) async throws -> String {
+        guard let base = URL(string: config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              base.scheme?.lowercased() == "https", base.host != nil else {
+            throw SyncError.message("请填写有效的 HTTPS WebDAV 地址；为保护账号密码，不支持明文 HTTP")
+        }
+        let endpoint = try resourceURL(base: base, path: config.remotePath)
+
+        let local = try await makePackage(context: context)
+        let remote: SyncPackage?
+        do {
+            let data = try await request(url: endpoint, method: "GET", username: config.username, password: config.password)
+            remote = try JSONDecoder.sync.decode(SyncPackage.self, from: data)
+        } catch let error as SyncError {
+            if case .notFound = error {
+                remote = nil
+            } else { throw error }
+        }
+
+        let merged = try merge(local: local, remote: remote)
+        let encoded = try JSONEncoder.sync.encode(merged)
+        do {
+            _ = try await request(url: endpoint, method: "PUT", body: encoded, username: config.username, password: config.password)
+        } catch let error as SyncError {
+            guard case .status(409, _, _) = error else { throw error }
+            do {
+                try await makeCollectionIfNeeded(base: base, remotePath: config.remotePath, username: config.username, password: config.password)
+                _ = try await request(url: endpoint, method: "PUT", body: encoded, username: config.username, password: config.password)
+            } catch let retryError as SyncError {
+                if case .message(let message) = retryError, message.contains("403") { throw retryError }
+                throw SyncError.message("WebDAV 写入返回 409，尝试创建远程父目录后仍失败。请检查远程路径是否正确、父目录是否可创建，以及服务商是否要求使用专用 WebDAV 根地址。原始错误：\(retryError.localizedDescription)")
+            }
+        }
+        try await apply(merged, context: context)
+        try context.save()
+        return merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private static func makePackage(context: ModelContext) async throws -> SyncPackage {
+        let drugs = try context.fetch(FetchDescriptor<LocalDrug>())
+        let schedules = try context.fetch(FetchDescriptor<LocalSchedule>())
+        let logs = try context.fetch(FetchDescriptor<LocalIntakeLog>())
+        let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first ?? LocalPreferences()
+        var files: [String: String] = [:]
+        let syncDrugs = try drugs.map { drug -> SyncDrug in
+            var pdfFilename: String?
+            if drug.deletedAt == nil, let path = drug.instructionPDFURL, FileManager.default.fileExists(atPath: path) {
+                let filename = "\(drug.id)-\(URL(fileURLWithPath: path).lastPathComponent)"
+                files[filename] = try Data(contentsOf: URL(fileURLWithPath: path)).base64EncodedString()
+                pdfFilename = filename
+            }
+            return SyncDrug(id: drug.id, name: drug.name, tradeName: drug.tradeName, approvalNumber: drug.approvalNumber,
+                            companyCN: drug.companyCN, companyEN: drug.companyEN, mahCN: drug.mahCN, mahEN: drug.mahEN,
+                            dosageForm: drug.dosageForm, specification: drug.specification, drugCode: drug.drugCode,
+                            drugCodeRemark: drug.drugCodeRemark, halflifeHours: drug.halflifeHours,
+                             tmaxHours: drug.tmaxHours, pdfFilename: pdfFilename, updatedAt: drug.updatedAt, deletedAt: drug.deletedAt)
+        }
+        return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: syncDrugs,
+            schedules: schedules.map { SyncSchedule(id: $0.id, drugID: $0.drugID, drugName: $0.drugName, specification: $0.specification,
+                dosage: $0.dosage, reminderTime: $0.reminderTime, weekdays: $0.weekdays, icon: $0.icon,
+                 isArchived: $0.isArchived, notificationEnabled: $0.notificationEnabled, startDate: $0.startDate, endDate: $0.endDate, updatedAt: $0.updatedAt, deletedAt: $0.deletedAt) },
+            logs: logs.map { SyncLog(id: $0.id, scheduleID: $0.scheduleID, actualTime: $0.actualTime, status: $0.status, updatedAt: $0.updatedAt, drugID: $0.drugID, dosage: $0.dosage, snapshotInferred: $0.snapshotInferred) },
+            preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.updatedAt), pdfs: files)
+    }
+
+    static func merge(local: SyncPackage, remote: SyncPackage?) throws -> SyncPackage {
+        let remote = remote ?? local
+        guard (1...2).contains(remote.formatVersion) else { throw SyncError.message("WebDAV 上的数据版本不兼容") }
+        func newer<T>(_ localItems: [T], _ remoteItems: [T], id: (T) -> String, date: (T) -> Date) -> [T] {
+            var values = Dictionary(uniqueKeysWithValues: localItems.map { (id($0), $0) })
+            for item in remoteItems {
+                let key = id(item)
+                if let current = values[key], date(current) >= date(item) { continue }
+                values[key] = item
+            }
+            return Array(values.values)
+        }
+        let drugs = newer(local.drugs, remote.drugs, id: { String($0.id) }, date: \.updatedAt)
+        let schedules = newer(local.schedules, remote.schedules, id: { String($0.id) }, date: \.updatedAt)
+        var logs = newer(local.logs, remote.logs, id: { $0.id.uuidString }, date: \.updatedAt)
+        let snapshots = (local.logs + remote.logs).filter { $0.dosage != nil }.sorted {
+            if ($0.snapshotInferred == true) != ($1.snapshotInferred == true) { return $0.snapshotInferred != true }
+            return $0.updatedAt > $1.updatedAt
+        }
+        for index in logs.indices where logs[index].dosage == nil || logs[index].snapshotInferred == true {
+            if let snapshot = snapshots.first(where: { $0.id == logs[index].id }) {
+                logs[index].drugID = snapshot.drugID
+                logs[index].dosage = snapshot.dosage
+                logs[index].snapshotInferred = snapshot.snapshotInferred
+            } else if let schedule = schedules.first(where: { $0.id == logs[index].scheduleID }) {
+                logs[index].drugID = schedule.drugID
+                logs[index].dosage = schedule.dosage
+                logs[index].snapshotInferred = true
+            }
+        }
+        let preferences = local.preferences.updatedAt >= remote.preferences.updatedAt ? local.preferences : remote.preferences
+        var pdfs = remote.pdfs; for (name, file) in local.pdfs { pdfs[name] = file }
+        let referenced = Set(drugs.filter { $0.deletedAt == nil }.compactMap(\.pdfFilename))
+        pdfs = pdfs.filter { referenced.contains($0.key) }
+        return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: drugs, schedules: schedules, logs: logs, preferences: preferences, pdfs: pdfs)
+    }
+
+    private static func apply(_ package: SyncPackage, context: ModelContext) async throws {
+        let currentDrugs = try context.fetch(FetchDescriptor<LocalDrug>())
+        for item in package.drugs {
+            if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
+            if let deletedAt = item.deletedAt {
+                let drug = currentDrugs.first(where: { $0.id == item.id }) ?? LocalDrug(id: item.id, name: item.name)
+                let path = drug.instructionPDFURL
+                drug.deletedAt = deletedAt
+                drug.updatedAt = item.updatedAt
+                drug.instructionPDFURL = nil
+                if drug.modelContext == nil { context.insert(drug) }
+                try context.save()
+                if let path { try FileManager.default.removeItem(atPath: path) }
+                continue
+            }
+            if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
+            let pdfPath: String?
+            if let filename = item.pdfFilename, let encoded = package.pdfs[filename], let data = Data(base64Encoded: encoded) {
+                let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DrugInstructions", isDirectory: true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let url = directory.appendingPathComponent(URL(fileURLWithPath: filename).lastPathComponent)
+                try data.write(to: url, options: .atomic); pdfPath = url.path
+            } else { pdfPath = nil }
+            let values = (name: item.name, trade: item.tradeName, approval: item.approvalNumber, company: item.companyCN,
+                companyEN: item.companyEN, mah: item.mahCN, mahEN: item.mahEN, form: item.dosageForm, specification: item.specification,
+                code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfPath, date: item.updatedAt)
+            if let drug = currentDrugs.first(where: { $0.id == item.id }) {
+                let previousPDFPath = drug.instructionPDFURL
+                drug.name = values.name; drug.tradeName = values.trade; drug.approvalNumber = values.approval; drug.companyCN = values.company
+                drug.companyEN = values.companyEN; drug.mahCN = values.mah; drug.mahEN = values.mahEN; drug.dosageForm = values.form
+                drug.specification = values.specification; drug.drugCode = values.code; drug.drugCodeRemark = values.remark
+                drug.halflifeHours = values.half; drug.tmaxHours = values.peak; drug.instructionPDFURL = values.pdf; drug.updatedAt = values.date
+                drug.deletedAt = nil
+                if let previousPDFPath, previousPDFPath != values.pdf { try FileManager.default.removeItem(atPath: previousPDFPath) }
+            } else {
+                context.insert(LocalDrug(id: item.id, name: values.name, tradeName: values.trade, approvalNumber: values.approval,
+                    companyCN: values.company, companyEN: values.companyEN, mahCN: values.mah, mahEN: values.mahEN, dosageForm: values.form,
+                    specification: values.specification, drugCode: values.code, drugCodeRemark: values.remark, halflifeHours: values.half,
+                    tmaxHours: values.peak, instructionPDFURL: values.pdf, updatedAt: values.date))
+            }
+        }
+        let currentSchedules = try context.fetch(FetchDescriptor<LocalSchedule>())
+        for item in package.schedules {
+            if let current = currentSchedules.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
+            if let current = currentSchedules.first(where: { $0.id == item.id }) {
+                current.drugID = item.drugID; current.drugName = item.drugName; current.specification = item.specification
+                current.dosage = item.dosage; current.reminderTime = item.reminderTime; current.weekdays = item.weekdays
+                current.icon = item.icon; current.isArchived = item.isArchived; current.notificationEnabled = item.notificationEnabled
+                current.startDate = item.startDate; current.endDate = item.endDate; current.updatedAt = item.updatedAt
+                current.deletedAt = item.deletedAt
+            } else {
+                let schedule = LocalSchedule(id: item.id, drugID: item.drugID, drugName: item.drugName, specification: item.specification,
+                    dosage: item.dosage, reminderTime: item.reminderTime, weekdays: item.weekdays, icon: item.icon,
+                    isArchived: item.isArchived, notificationEnabled: item.notificationEnabled, startDate: item.startDate,
+                    endDate: item.endDate, updatedAt: item.updatedAt)
+                schedule.deletedAt = item.deletedAt
+                context.insert(schedule)
+            }
+        }
+        let currentLogs = try context.fetch(FetchDescriptor<LocalIntakeLog>())
+        let mergedSchedules = try context.fetch(FetchDescriptor<LocalSchedule>())
+        for item in package.logs {
+            let existing = currentLogs.first { $0.id == item.id }
+            let log = existing ?? LocalIntakeLog(id: item.id, scheduleID: item.scheduleID, actualTime: item.actualTime, status: item.status, updatedAt: item.updatedAt)
+            let incomingIsNewer = existing == nil || log.updatedAt < item.updatedAt
+            if existing == nil { context.insert(log) }
+            if incomingIsNewer {
+                log.scheduleID = item.scheduleID; log.actualTime = item.actualTime
+                log.status = item.status; log.updatedAt = item.updatedAt
+            }
+            if let dosage = item.dosage, log.dosage == nil || log.snapshotInferred == true || incomingIsNewer {
+                log.dosage = dosage; log.drugID = item.drugID; log.snapshotInferred = item.snapshotInferred
+            }
+            if let schedule = mergedSchedules.first(where: { $0.id == log.scheduleID }) { log.capture(schedule, inferred: true) }
+        }
+        let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first
+        if let preferences, preferences.updatedAt < package.preferences.updatedAt {
+            preferences.notificationsEnabled = package.preferences.notificationsEnabled
+            preferences.remindersSyncEnabled = package.preferences.remindersSyncEnabled
+            preferences.updatedAt = package.preferences.updatedAt
+        } else if preferences == nil {
+            context.insert(LocalPreferences(notificationsEnabled: package.preferences.notificationsEnabled, remindersSyncEnabled: package.preferences.remindersSyncEnabled, updatedAt: package.preferences.updatedAt))
+        }
+        try await ReminderService.refresh(context: context)
+    }
+
+    private static func resourceURL(base: URL, path: String) throws -> URL {
+        var url = base
+        for component in path.split(separator: "/") { url.append(path: String(component)) }
+        return url
+    }
+
+    private static func makeCollectionIfNeeded(base: URL, remotePath: String, username: String, password: String) async throws {
+        let components = remotePath.split(separator: "/").dropLast()
+        guard !components.isEmpty else { return }
+        var current = base
+        for component in components {
+            current.append(path: String(component), directoryHint: .isDirectory)
+            do {
+                _ = try await request(url: current, method: "MKCOL", username: username, password: password, accepted: [200, 201, 204, 405])
+            } catch let error as SyncError {
+                if case .status(409, _, _) = error {
+                    // Parent collection is missing or inaccessible; surface the actual failing collection.
+                    throw SyncError.message("创建 WebDAV 目录失败（409）：\(current.absoluteString)。请确认父目录已存在且路径拼写正确。")
+                }
+                throw error
+            }
+        }
+    }
+
+    private static func request(url: URL, method: String, body: Data? = nil, username: String, password: String, accepted: Set<Int> = [200, 201, 204]) async throws -> Data {
+        var request = URLRequest(url: url); request.httpMethod = method; request.httpBody = body
+        request.timeoutInterval = 40
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        if !username.isEmpty {
+            let credentials = Data("\(username):\(password)".utf8).base64EncodedString()
+            request.setValue("Basic \(credentials)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let response = response as? HTTPURLResponse else { throw SyncError.message("WebDAV 没有返回有效响应") }
+        if response.statusCode == 404 { throw SyncError.notFound }
+        guard accepted.contains(response.statusCode) else {
+            let detail = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).prefix(280) ?? ""
+            if response.statusCode == 403 {
+                let suffix = detail.isEmpty ? "" : "\n服务器返回：\(detail)"
+                throw SyncError.message("WebDAV 拒绝访问（403）。失败请求：\(method) \(url.absoluteString)。请检查远程路径和读写权限；部分服务商要求 WebDAV 专用根地址，且可能禁止 MKCOL。\(suffix)")
+            }
+            if response.statusCode == 401 {
+                throw SyncError.message("WebDAV 认证失败（401）。失败请求：\(method) \(url.absoluteString)。请检查用户名和密码/应用专用密码。")
+            }
+            throw SyncError.status(response.statusCode, method: method, url: url.absoluteString)
+        }
+        return data
+    }
+}
+
+enum AppleRemindersService {
+    static func scheduleID(in notes: String?) -> Int? {
+        guard let line = notes?.components(separatedBy: .newlines).first,
+              line.hasPrefix("concenter-schedule:") else { return nil }
+        return Int(line.dropFirst("concenter-schedule:".count))
+    }
+
+    static func sync(_ schedules: [LocalSchedule]) async throws -> String {
+        let store = EKEventStore()
+        let granted: Bool
+        if #available(iOS 17.0, macOS 14.0, visionOS 1.0, *) { granted = try await store.requestFullAccessToReminders() }
+        else { granted = try await store.requestAccess(to: .reminder) }
+        guard granted else { throw SyncError.message("没有获得 Apple 提醒事项访问权限") }
+        let calendar: EKCalendar
+        if let existingCalendar = store.calendars(for: .reminder).first(where: { $0.title == "Concenter" }) {
+            calendar = existingCalendar
+        } else {
+            let value = EKCalendar(for: .reminder, eventStore: store); value.title = "Concenter"
+            value.source = store.defaultCalendarForNewReminders()?.source ?? store.sources.first(where: { $0.sourceType == .local })
+            guard value.source != nil else { throw SyncError.message("找不到可用于创建提醒事项的日历账户") }
+            try store.saveCalendar(value, commit: true)
+            calendar = value
+        }
+        let existing: [EKReminder] = await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: store.predicateForReminders(in: [calendar])) { reminders in
+                continuation.resume(returning: reminders ?? [])
+            }
+        }
+        var byID: [String: EKReminder] = [:]
+        let activeIDs = Set(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.notificationEnabled }.map(\.id))
+        for reminder in existing {
+            guard let id = scheduleID(in: reminder.notes) else { continue }
+            guard activeIDs.contains(id) else { try store.remove(reminder, commit: true); continue }
+            let key = String(id)
+            if byID[key] != nil { try store.remove(reminder, commit: true) }
+            else { byID[key] = reminder }
+        }
+        for schedule in schedules {
+            let key = String(schedule.id)
+            guard schedule.deletedAt == nil, !schedule.isArchived, schedule.notificationEnabled else { continue }
+            guard let next = schedule.nextOccurrence(after: .now) else {
+                if let old = byID[key] { try store.remove(old, commit: true) }
+                continue
+            }
+            let reminder = byID[key] ?? EKReminder(eventStore: store)
+            reminder.calendar = calendar; reminder.title = "用药：\(schedule.drugName)"
+            reminder.notes = "concenter-schedule:\(key)\n剂量：\(schedule.dosage)\n规格：\(schedule.specification)"
+            configure(reminder, schedule: schedule, next: next)
+            try store.save(reminder, commit: true)
+        }
+        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.nextOccurrence(after: .now) != nil }.count) 条提醒"
+    }
+
+    static func configure(_ reminder: EKReminder, schedule: LocalSchedule, next: Date, calendar: Calendar = .current) {
+        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: next)
+        components.calendar = calendar
+        components.timeZone = calendar.timeZone
+        reminder.isCompleted = false
+        reminder.startDateComponents = components
+        reminder.dueDateComponents = components
+        reminder.alarms = [EKAlarm(relativeOffset: 0)]
+        let weekdays = schedule.weekdaySet.isEmpty ? Set(1...7) : schedule.weekdaySet
+        let days = weekdays.sorted().compactMap { day -> EKRecurrenceDayOfWeek? in
+            guard let weekday = EKWeekday(rawValue: ReminderService.calendarWeekday(day)) else { return nil }
+            return EKRecurrenceDayOfWeek(weekday)
+        }
+        let end = schedule.endDate.flatMap { LocalSchedule.localDate($0, calendar: calendar) }
+            .flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }
+            .map { EKRecurrenceEnd(end: $0.addingTimeInterval(-1)) }
+        reminder.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, daysOfTheWeek: days,
+            daysOfTheMonth: nil, monthsOfTheYear: nil, weeksOfTheYear: nil, daysOfTheYear: nil, setPositions: nil, end: end)]
+    }
+}
+
+enum SyncError: LocalizedError {
+    case message(String), status(Int, method: String = "", url: String = ""), notFound
+    var errorDescription: String? {
+        switch self {
+        case .message(let text): text
+        case .status(let code, let method, let url): "WebDAV 请求失败（HTTP \(code)，\(method) \(url)）"
+        case .notFound: "WebDAV 文件不存在"
+        }
+    }
+}
+
+extension JSONEncoder {
+    static var sync: JSONEncoder {
+        let value = JSONEncoder()
+        value.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(date.timeIntervalSince1970)
+        }
+        value.outputFormatting = [.sortedKeys]
+        return value
+    }
+}
+extension JSONDecoder {
+    static var sync: JSONDecoder {
+        let value = JSONDecoder()
+        value.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            if let seconds = try? container.decode(Double.self) { return Date(timeIntervalSince1970: seconds) }
+            let text = try container.decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: text) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            guard let date = formatter.date(from: text) else {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "无效的同步日期")
+            }
+            return date
+        }
+        return value
+    }
+}
+
+enum CredentialVault {
+    static func save(_ password: String, account: String) throws {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.leslie.concenter.webdav", kSecAttrAccount as String: account]
+        SecItemDelete(query as CFDictionary)
+        guard !password.isEmpty else { return }
+        var item = query; item[kSecValueData as String] = Data(password.utf8)
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw SyncError.message("无法安全保存 WebDAV 密码") }
+    }
+    static func load(account: String) -> String {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.leslie.concenter.webdav", kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}

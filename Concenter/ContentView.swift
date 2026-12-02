@@ -1,0 +1,1165 @@
+import SwiftUI
+import Charts
+import UniformTypeIdentifiers
+import SwiftData
+
+struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.modelContext) private var modelContext
+    @State private var selection = AppSection.calendar
+    @State private var interactionCoordinator = DrugInteractionCoordinator()
+    @State private var reminderError: String?
+
+    var body: some View {
+        mainInterface
+        .tint(Color.accentColor)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await refreshReminders() } }
+        }
+        .alert("通知更新失败", isPresented: Binding(get: { reminderError != nil }, set: { if !$0 { reminderError = nil } })) {
+            Button("好", role: .cancel) { reminderError = nil }
+        } message: { Text(reminderError ?? "") }
+        .confirmationDialog("发送新药信息进行相互作用筛查？", isPresented: Binding(get: { interactionCoordinator.pendingDrug != nil }, set: { if !$0 { interactionCoordinator.pendingDrug = nil } }), titleVisibility: .visible) {
+            Button("发送并检查") { Task { await interactionCoordinator.confirm(modelContext) } }
+            Button("暂不检查", role: .cancel) { interactionCoordinator.pendingDrug = nil }
+        } message: {
+            if let drug = interactionCoordinator.pendingDrug { Text("将向 DeepSeek 发送当前常用药名称及“\(drug.displayName)”以检查潜在相互作用。") }
+        }
+        .alert("药物相互作用提示", isPresented: Binding(get: { interactionCoordinator.assessment != nil || interactionCoordinator.error != nil }, set: { if !$0 { interactionCoordinator.assessment = nil; interactionCoordinator.error = nil } })) {
+            Button("我已了解", role: .cancel) { interactionCoordinator.assessment = nil; interactionCoordinator.error = nil }
+        } message: {
+            if let assessment = interactionCoordinator.assessment { Text(assessment.response) }
+            else { Text(interactionCoordinator.error ?? "") }
+        }
+    }
+
+    private func refreshReminders() async {
+        do { try await ReminderService.refresh(context: modelContext) }
+        catch { reminderError = error.localizedDescription }
+    }
+
+    private var mainInterface: some View {
+        #if os(iOS) || os(visionOS)
+        TabView(selection: $selection) {
+            ForEach(AppSection.allCases) { section in
+                NavigationStack {
+                    section.view
+                        .navigationDestination(for: AppSection.self) { $0.view }
+                }
+                    .tabItem { Label(section.title, systemImage: section.symbol) }
+                    .tag(section)
+            }
+        }
+        .toolbarBackground(.visible, for: .tabBar)
+        #else
+        NavigationSplitView {
+            List(selection: $selection) {
+                Section("用药管理") {
+                    ForEach(AppSection.primary) { section in NavigationLink(value: section) { Label(section.title, systemImage: section.symbol) } }
+                }
+                Section("工具与设置") {
+                    ForEach(AppSection.secondary) { section in NavigationLink(value: section) { Label(section.title, systemImage: section.symbol) } }
+                }
+            }
+            .navigationTitle("Concenter")
+            .listStyle(.sidebar)
+        } detail: {
+            NavigationStack {
+                selection.view
+                    .navigationDestination(for: AppSection.self) { $0.view }
+            }
+        }
+        #endif
+    }
+}
+
+enum AppSection: String, CaseIterable, Identifiable {
+    case calendar, common, records, profile
+    var id: String { rawValue }
+    static var primary: [AppSection] { [.calendar, .common, .records] }
+    static var secondary: [AppSection] { [.profile] }
+    var title: String {
+        switch self { case .calendar: "日历"; case .common: "常用药"; case .records: "病例"; case .profile: "我的" }
+    }
+    var symbol: String {
+        switch self { case .calendar: "calendar"; case .common: "heart"; case .records: "cross.case"; case .profile: "person.crop.circle" }
+    }
+    @ViewBuilder var view: some View {
+        switch self {
+        case .calendar: CalendarView()
+        case .common: CommonMedicationsView()
+        case .records: CaseRecordsView()
+        case .profile: ProfileView()
+        }
+    }
+}
+
+struct CalendarView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalSchedule.reminderTime) private var localSchedules: [LocalSchedule]
+    @Query private var localLogs: [LocalIntakeLog]
+    @State private var selectedDate = Calendar.current.startOfDay(for: .now)
+    @State private var showingAdd = false
+    @State private var isLoading = true
+    @State private var error: String?
+
+    private var todaysSchedules: [LocalSchedule] {
+        let weekday = Calendar.current.component(.weekday, from: selectedDate)
+        let normalized = weekday == 1 ? 7 : weekday - 1
+        let selected = ISO8601DateFormatter.concenterDate.string(from: selectedDate)
+        return localSchedules.filter {
+            $0.deletedAt == nil && !$0.isArchived && ($0.weekdaySet.isEmpty || $0.weekdaySet.contains(normalized)) &&
+            ($0.startDate == nil || $0.startDate! <= selected) && ($0.endDate == nil || $0.endDate! >= selected)
+        }
+    }
+    private var loggedScheduleIDs: Set<Int> { Set(localLogs.filter { Calendar.current.isDate($0.date, inSameDayAs: selectedDate) }.map(\.scheduleID)) }
+
+    var body: some View {
+        List {
+            Section {
+                DatePicker("日期", selection: $selectedDate, displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .labelsHidden()
+                    .onChange(of: selectedDate) { _, _ in Task { await loadLogs() } }
+            }
+            Section("\(selectedDate.formatted(date: .complete, time: .omitted)) · 提醒") {
+                if isLoading { ProgressView().frame(maxWidth: .infinity) }
+                else if todaysSchedules.isEmpty { ContentUnavailableView("今天没有提醒", systemImage: "checkmark.circle") }
+                ForEach(todaysSchedules) { item in
+                    HStack(spacing: 12) {
+                            Image(systemName: DosageFormIcon.symbol(item.icon)).foregroundStyle(.teal).frame(width: 34, height: 34).background(.teal.opacity(0.1), in: Circle())
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.drugName).fontWeight(.semibold)
+                            Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if loggedScheduleIDs.contains(item.id) {
+                            Label("已服", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                        } else {
+                            Button("打卡") { Task { await take(item) } }.buttonStyle(.borderedProminent).controlSize(.small)
+                                .disabled(!Calendar.current.isDateInToday(selectedDate))
+                        }
+                    }.padding(.vertical, 4)
+                }
+            }
+            if let error { Section { Text(error).foregroundStyle(.red) } }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle(selectedDate.formatted(.dateTime.month(.wide)))
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { showingAdd = true } label: { Label("添加提醒", systemImage: "plus") }
+            }
+        }
+        .sheet(isPresented: $showingAdd) { ScheduleEditorView { Task { await load() } } }
+        .refreshable { await load() }
+        .task { await load() }
+    }
+
+    private func load() async {
+        isLoading = true
+        await loadLogs()
+        do {
+            try await ReminderService.refresh(context: modelContext)
+            error = nil
+        } catch { self.error = error.localizedDescription }
+        isLoading = false
+    }
+
+    private func loadLogs() async { }
+
+    private func take(_ schedule: LocalSchedule) async {
+        guard Calendar.current.isDateInToday(selectedDate), schedule.deletedAt == nil else { return }
+        do {
+            let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: .now))
+            log.capture(schedule)
+            modelContext.insert(log)
+            try modelContext.save()
+            await loadLogs()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct ScheduleEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+    var onSave: () -> Void
+    @State private var search = ""
+    @State private var selectedDrug: Drug?
+    @State private var customName = ""
+    @State private var customDosageForm = ""
+    @State private var specification = ""
+    @State private var dosage = ""
+    @State private var time = Date.now
+    @State private var selectedDays = Set(1...7)
+    @State private var notifications = true
+    @State private var startDate = Date.now
+    @State private var endDateEnabled = false
+    @State private var endDate = Calendar.current.date(byAdding: .day, value: 30, to: .now) ?? .now
+    @State private var isSaving = false
+    @State private var error: String?
+
+    private let dayLabels = ["一", "二", "三", "四", "五", "六", "日"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("药品") {
+                    TextField("搜索药品库", text: $search)
+                    if let selectedDrug {
+                        HStack {
+                            Image(systemName: DosageFormIcon.symbol(selectedDrug.dosageForm)).foregroundStyle(.teal)
+                            VStack(alignment: .leading) { Text(selectedDrug.displayName); Text([selectedDrug.dosageForm, selectedDrug.specification].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
+                            Spacer(); Button("更换") { self.selectedDrug = nil; search = "" }
+                        }
+                    } else {
+                        ForEach(matchingDrugs) { drug in
+                            Button { selectedDrug = drug; customName = drug.name; specification = drug.specification ?? ""; search = "" } label: {
+                                HStack { Image(systemName: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal); VStack(alignment: .leading) { Text(drug.displayName); Text([drug.dosageForm, drug.specification].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }; Spacer(); Image(systemName: "plus.circle") }
+                            }.foregroundStyle(.primary)
+                        }
+                        if matchingDrugs.isEmpty && !search.isEmpty { Text("未找到药品；可填写自定义药名，或继续输入搜索。").font(.caption).foregroundStyle(.secondary) }
+                        if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || matchingDrugs.isEmpty {
+                            TextField("自定义药品名称", text: $customName)
+                        }
+                    }
+                    TextField("规格", text: $specification)
+                    if selectedDrug == nil {
+                        TextField("剂型（片剂、喷剂等）", text: $customDosageForm)
+                        Label(customDosageForm.isEmpty ? "其他剂型" : customDosageForm,
+                              systemImage: DosageFormIcon.symbol(customDosageForm)).foregroundStyle(.teal)
+                    }
+                    TextField("每次剂量", text: $dosage)
+                }
+                Section("计划") {
+                    DatePicker("开始日期", selection: $startDate, displayedComponents: .date)
+                    DatePicker("提醒时间", selection: $time, displayedComponents: .hourAndMinute)
+                    HStack {
+                        ForEach(1...7, id: \.self) { day in
+                            let isSelected = selectedDays.contains(day)
+                            Button(dayLabels[day - 1]) { if isSelected { selectedDays.remove(day) } else { selectedDays.insert(day) } }
+                                .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
+                                .background(isSelected ? Color.teal : Color.secondary.opacity(0.12), in: Circle())
+                                .foregroundStyle(isSelected ? .white : .primary)
+                        }
+                    }.buttonStyle(.plain)
+                    Toggle("设置本机通知", isOn: $notifications)
+                    Toggle("设置结束日期", isOn: $endDateEnabled)
+                    if endDateEnabled { DatePicker("结束日期", selection: $endDate, in: startDate..., displayedComponents: .date) }
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("添加提醒")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await save() } }.disabled(isSaving || (selectedDrug == nil && customName.isEmpty) || dosage.isEmpty || selectedDays.isEmpty) }
+            }
+        }
+        .frame(minWidth: 340, minHeight: 520)
+    }
+
+    private var matchingDrugs: [Drug] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        return Array(localDrugs.filter { $0.deletedAt == nil && ($0.displayName.localizedCaseInsensitiveContains(query) || ($0.companyCN?.localizedCaseInsensitiveContains(query) ?? false) || ($0.specification?.localizedCaseInsensitiveContains(query) ?? false)) }.prefix(12).map(Drug.init(local:)))
+    }
+
+    private func save() async {
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            var permissionGranted = true
+            if notifications { permissionGranted = await ReminderService.requestPermission() }
+            let timeString = time.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+            let form = selectedDrug?.dosageForm ?? customDosageForm
+            let schedule = LocalSchedule(drugID: selectedDrug?.id, drugName: selectedDrug?.name ?? customName, specification: specification, dosage: dosage, reminderTime: timeString, weekdays: selectedDays.sorted().map(String.init).joined(separator: ","), icon: DosageFormIcon.symbol(form), notificationEnabled: notifications, startDate: ISO8601DateFormatter.concenterDate.string(from: startDate), endDate: endDateEnabled ? ISO8601DateFormatter.concenterDate.string(from: endDate) : nil)
+            modelContext.insert(schedule)
+            try modelContext.save()
+            await ReminderService.schedule(schedule, context: modelContext)
+            if !permissionGranted { error = "提醒已保存，但系统通知权限未开启；可在系统设置中允许通知。" }
+            if let preference = try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first, preference.remindersSyncEnabled {
+                let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
+                do { _ = try await AppleRemindersService.sync(schedules) }
+                catch { self.error = "提醒已保存，但同步到 Apple 提醒事项失败：\(error.localizedDescription)" }
+            }
+            onSave()
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct CommonMedicationsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalSchedule.reminderTime) private var schedules: [LocalSchedule]
+    @State private var showingAdd = false
+    @State private var error: String?
+    @State private var editing: LocalSchedule?
+    @State private var showingConcentration = false
+
+    private var active: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && !$0.isArchived } }
+    private var archived: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && $0.isArchived } }
+
+    var body: some View {
+        List {
+            Section("提醒中的药品") {
+                if active.isEmpty { ContentUnavailableView("还没有常用药", systemImage: "heart", description: Text("添加提醒后会显示在这里")) }
+                ForEach(active) { schedule in scheduleRow(schedule) }
+            }
+            if !archived.isEmpty {
+                Section("已归档") { ForEach(archived) { schedule in scheduleRow(schedule) } }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("常用药")
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { showingConcentration = true } label: { Label("浓度曲线", systemImage: "chart.xyaxis.line") }
+                Button { showingAdd = true } label: { Image(systemName: "plus") }
+            }
+        }
+        .sheet(isPresented: $showingAdd) { ScheduleEditorView { Task { await load() } } }
+        .navigationDestination(isPresented: $showingConcentration) { ConcentrationView() }
+        .navigationDestination(item: $editing) { item in ScheduleActionsView(schedule: item) { Task { await load() } } }
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    private func scheduleRow(_ schedule: LocalSchedule) -> some View {
+        Button { editing = schedule } label: {
+            HStack {
+                Image(systemName: DosageFormIcon.symbol(schedule.icon)).foregroundStyle(.teal).frame(width: 34)
+                VStack(alignment: .leading) { Text(schedule.drugName).fontWeight(.medium); Text("\(schedule.dosage) · \(schedule.reminderTime)").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
+            }
+        }.foregroundStyle(.primary)
+    }
+
+    private func load() async { error = nil }
+}
+
+struct ScheduleActionsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var schedule: LocalSchedule
+    var onChange: () -> Void
+    @State private var showingDeleteConfirmation = false
+    @State private var deletionError: String?
+
+    var body: some View {
+        List {
+            Section("用药计划") {
+                LabeledContent("药品", value: schedule.drugName)
+                LabeledContent("剂量", value: schedule.dosage)
+                LabeledContent("规格", value: schedule.specification.isEmpty ? "未填写" : schedule.specification)
+                LabeledContent("提醒时间", value: schedule.reminderTime)
+                LabeledContent("重复", value: weekdayDescription(schedule.weekdaySet))
+            }
+            Section("操作") {
+                Button(schedule.isArchived ? "取消归档" : "归档提醒", systemImage: schedule.isArchived ? "tray.and.arrow.up" : "archivebox") {
+                    let originalArchived = schedule.isArchived
+                    let originalUpdatedAt = schedule.updatedAt
+                    schedule.isArchived.toggle(); schedule.updatedAt = .now
+                    do {
+                        try modelContext.save()
+                        Task {
+                            do {
+                                try await ReminderService.refresh(context: modelContext)
+                                onChange()
+                            } catch { deletionError = error.localizedDescription }
+                        }
+                    } catch {
+                        schedule.isArchived = originalArchived
+                        schedule.updatedAt = originalUpdatedAt
+                        modelContext.rollback()
+                        deletionError = error.localizedDescription
+                    }
+                }
+                Button("删除提醒", systemImage: "trash", role: .destructive) { showingDeleteConfirmation = true }
+            }
+            if let deletionError { Text(deletionError).foregroundStyle(.red) }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle(schedule.drugName)
+        .confirmationDialog("删除此用药提醒？", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
+            Button("删除提醒", role: .destructive) {
+                do {
+                    let logs = try modelContext.fetch(FetchDescriptor<LocalIntakeLog>())
+                    for log in logs where log.scheduleID == schedule.id { log.capture(schedule, inferred: true) }
+                    let deletedAt = Date.now
+                    schedule.deletedAt = deletedAt
+                    schedule.updatedAt = deletedAt
+                    try modelContext.save()
+                    onChange()
+                    Task {
+                        do {
+                            try await ReminderService.refresh(context: modelContext)
+                            if try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first?.remindersSyncEnabled == true {
+                                _ = try await AppleRemindersService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
+                            }
+                            dismiss()
+                        } catch { deletionError = error.localizedDescription }
+                    }
+                } catch {
+                    modelContext.rollback()
+                    deletionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func weekdayDescription(_ days: Set<Int>) -> String {
+        if days.isEmpty || days == Set(1...7) { return "每天" }
+        let labels = ["一", "二", "三", "四", "五", "六", "日"]
+        return "每周" + days.sorted().map { labels[$0 - 1] }.joined(separator: "、")
+    }
+}
+
+struct ConcentrationView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+    @Query private var intakeLogs: [LocalIntakeLog]
+    @Query private var schedules: [LocalSchedule]
+    @State private var selectedDrugID: Int?
+    @State private var error: String?
+    @State private var deepSeekAnalysis: String?
+    @State private var isAnalyzing = false
+
+    private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
+    private var selectedDrug: Drug? { drugs.first { $0.id == selectedDrugID } ?? drugs.first }
+
+    private func curve(at now: Date) -> (points: [(hour: Double, level: Double)], count: Int, warning: String?) {
+        guard let drug = selectedDrug,
+              let halfLife = drug.halflifeHours, halfLife > 0,
+              let tmax = drug.tmaxHours, tmax > 0,
+              halfLife.isFinite, tmax.isFinite else { return ([], 0, nil) }
+        let scheduleByID = Dictionary(schedules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let matching = intakeLogs.filter { log in
+            log.status == "taken" && (log.drugID ?? scheduleByID[log.scheduleID]?.drugID) == drug.id
+        }
+        let doses = matching.compactMap { log -> (date: Date, amount: DoseAmount)? in
+            guard log.status == "taken",
+                  log.date != .distantPast,
+                  let dosage = log.dosage ?? scheduleByID[log.scheduleID]?.dosage,
+                  let amount = DoseAmount.parse(dosage) else { return nil }
+            return (log.date, amount)
+        }
+        let result = ConcentrationModel.curve(doses: doses.map {
+            ConcentrationModel.Dose(hour: $0.date.timeIntervalSince(now) / 3600, amount: $0.amount)
+        }, halfLife: halfLife, tmax: tmax)
+        guard !result.incompatibleUnits else {
+            return ([], 0, "服药记录的剂量单位无法统一，请核对质量、体积或片数单位。")
+        }
+        var warnings: [String] = []
+        if doses.count < matching.count {
+            warnings.append("有 \(matching.count - doses.count) 条记录的剂量或时间无法解析，未纳入曲线。支持如 0.5 片、1/2 片、半片、10 mg。")
+        }
+        if result.excluded > 0 {
+            warnings.append("有 \(result.excluded) 条记录在显示窗口外或残留低于单次峰值的百万分之一，未纳入曲线。")
+        }
+        if result.points.isEmpty && !doses.isEmpty && result.excluded == 0 {
+            warnings.append("药代参数超出可计算范围，请核对半衰期和达峰时间。")
+        }
+        return (result.points, result.count, warnings.isEmpty ? nil : warnings.joined(separator: "\n"))
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { timeline in
+        let result = curve(at: timeline.date)
+        List {
+            Section("药代动力学模拟") {
+                if drugs.isEmpty { ContentUnavailableView("暂无曲线数据", systemImage: "chart.xyaxis.line", description: Text("药品需要同时包含达峰时间与半衰期")) }
+                else {
+                    Picker("药品", selection: Binding(get: { selectedDrug?.id }, set: { selectedDrugID = $0 })) {
+                        ForEach(drugs) { drug in Text(drug.displayName).tag(Optional(drug.id)) }
+                    }
+                    if let warning = result.warning { Text(warning).foregroundStyle(.orange) }
+                     if !result.points.isEmpty {
+                        Chart(result.points, id: \.hour) { point in
+                            AreaMark(x: .value("小时", point.hour), y: .value("相对浓度", point.level)).foregroundStyle(.teal.opacity(0.15))
+                            LineMark(x: .value("小时", point.hour), y: .value("相对浓度", point.level)).foregroundStyle(.teal).interpolationMethod(.linear)
+                        }
+                        .chartXAxisLabel("相对当前时间（小时）")
+                        .chartYAxisLabel("相对浓度（叠加值）")
+                        .frame(height: 260)
+                        LabeledContent("纳入服药记录", value: "\(result.count) 次")
+                        LabeledContent("达峰时间", value: "\((selectedDrug?.tmaxHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
+                        LabeledContent("半衰期", value: "\((selectedDrug?.halflifeHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
+                         Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；包含 24 小时前仍在体内的药量。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
+                             .font(.caption).foregroundStyle(.secondary)
+                         Button {
+                             Task { await analyzeCurve(result.points) }
+                         } label: { if isAnalyzing { ProgressView() } else { Label("DeepSeek 分析曲线", systemImage: "sparkles") } }
+                         .disabled(isAnalyzing)
+                         if let deepSeekAnalysis { Text(deepSeekAnalysis).font(.callout) }
+                     } else {
+                         ContentUnavailableView("暂无可绘制服药记录", systemImage: "chart.xyaxis.line", description: Text(result.warning ?? "选择有达峰时间、半衰期且已有服药打卡的药品。剂量需可解析，例如 1 片或 10 mg。"))
+                     }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("浓度曲线")
+        }
+    }
+
+    private func analyzeCurve(_ points: [(hour: Double, level: Double)]) async {
+        guard let drug = selectedDrug else { return }
+        isAnalyzing = true; defer { isAnalyzing = false }
+        do {
+            let key = CredentialVault.load(account: "deepseek-api-key")
+            let summary = stride(from: 0, to: points.count, by: max(1, points.count / 24)).map { index in
+                String(format: "%.2f,%.3f", points[index].hour, points[index].level)
+            }.joined(separator: "; ")
+            deepSeekAnalysis = try await DeepSeekService.request(
+                prompt: "请用简体中文解释以下药物浓度相对估算曲线，指出趋势和限制，不提供剂量调整或治疗建议。药品：\(drug.displayName)，剂型：\(drug.dosageForm ?? "未知")，半衰期：\(drug.halflifeHours ?? 0)小时，达峰：\(drug.tmaxHours ?? 0)小时。采样点(小时,相对值)：\(summary)", apiKey: key)
+        } catch { deepSeekAnalysis = error.localizedDescription }
+    }
+}
+
+struct DrugLibraryView: View {
+    @Environment(\.modelContext) private var modelContext
+    @State private var interactionCoordinator = DrugInteractionCoordinator()
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+    @State private var search = ""
+    @State private var selectedDrug: Drug?
+    @State private var showingImport = false
+    @State private var showingAdd = false
+    @State private var error: String?
+    private var drugs: [Drug] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let active = localDrugs.filter { $0.deletedAt == nil }
+        return active.map(Drug.init(local:)).filter { drug in
+            query.isEmpty || drug.displayName.localizedCaseInsensitiveContains(query) ||
+                (drug.companyCN?.localizedCaseInsensitiveContains(query) ?? false) ||
+                (drug.drugCode?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(drugs) { drug in drugRow(drug) }
+            } header: { Text("本机药品：\(drugs.count) 项") }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .nativeGroupedListStyle()
+        .searchable(text: $search, prompt: "名称、厂商或编码")
+        .onSubmit(of: .search) { }
+        .navigationTitle("药品库")
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { showingAdd = true } label: { Image(systemName: "plus") }.help("添加药品")
+                Button { showingImport = true } label: { Image(systemName: "square.and.arrow.down") }.help("导入药品 CSV 或工作簿")
+            }
+        }
+        .confirmationDialog("发送新药信息进行相互作用筛查？", isPresented: Binding(get: { interactionCoordinator.pendingDrug != nil }, set: { if !$0 { interactionCoordinator.pendingDrug = nil } }), titleVisibility: .visible) {
+            Button("发送并检查") { Task { await interactionCoordinator.confirm(modelContext) } }
+            Button("暂不检查", role: .cancel) { interactionCoordinator.pendingDrug = nil }
+        } message: {
+            if let drug = interactionCoordinator.pendingDrug { Text("将向 DeepSeek 发送当前常用药名称及“\(drug.displayName)”以检查潜在相互作用。") }
+        }
+        .sheet(isPresented: $showingImport) { DrugImporterView { } }
+        .sheet(isPresented: $showingAdd) { AddDrugView { drug in interactionCoordinator.requestCheck(drug, context: modelContext) } }
+    }
+
+    private func drugSubtitle(_ drug: Drug) -> String {
+        [drug.dosageForm, drug.specification, drug.companyCN]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    private func drugRow(_ drug: Drug) -> some View {
+        NavigationLink {
+            DrugDetailView(drug: drug) { }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: DosageFormIcon.symbol(drug.dosageForm))
+                    .foregroundStyle(.teal).frame(width: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(drug.displayName).fontWeight(.medium)
+                    Text(drugSubtitle(drug)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            }
+        }.foregroundStyle(.primary)
+    }
+
+}
+
+struct DrugDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    @State var drug: Drug
+    var onChange: () -> Void
+    @State private var showingEditor = false
+    @State private var showingPDFPicker = false
+    @State private var showingDeleteConfirmation = false
+    @State private var error: String?
+    @State private var isUploading = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(drug.name) {
+                    detail("商品名", drug.tradeName)
+                    detail("批准文号", drug.approvalNumber)
+                    detail("生产厂商", drug.companyCN)
+                    detail("持有人", drug.mahCN)
+                    detail("剂型", drug.dosageForm)
+                    detail("规格", drug.specification)
+                    detail("溯源编码", drug.drugCode)
+                    detail("达峰时间", drug.tmaxHours.map { "\($0) 小时" })
+                    detail("半衰期", drug.halflifeHours.map { "\($0) 小时" })
+                    detail("说明书", drug.instructionPDFURL == nil ? "未上传" : "已上传")
+                }
+                Section {
+                    Button("编辑药品", systemImage: "pencil") { showingEditor = true }
+                    Button("导入说明书 PDF", systemImage: "doc.badge.plus") { showingPDFPicker = true }
+                        .disabled(isUploading)
+                    Button("删除药品", systemImage: "trash", role: .destructive) { showingDeleteConfirmation = true }
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("药品详情")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+        .navigationDestination(isPresented: $showingEditor) { DrugEditorView(drug: drug) { updated in
+            drug = updated
+                do {
+                    guard let local = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == updated.id }) else {
+                        throw APIError.server("药品已不存在")
+                    }
+                    local.name = updated.name; local.tradeName = updated.tradeName; local.approvalNumber = updated.approvalNumber
+                local.companyCN = updated.companyCN; local.dosageForm = updated.dosageForm; local.specification = updated.specification
+                local.halflifeHours = updated.halflifeHours; local.tmaxHours = updated.tmaxHours; local.updatedAt = .now
+                    try modelContext.save(); onChange()
+                } catch { self.error = error.localizedDescription }
+        } }
+        .confirmationDialog("删除此药品？", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
+            Button("删除药品", role: .destructive) {
+                let localDrug: LocalDrug
+                do {
+                    guard let found = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == drug.id }) else {
+                        error = "药品不存在"
+                        return
+                    }
+                    localDrug = found
+                } catch {
+                    self.error = error.localizedDescription
+                    return
+                }
+                let pdfPath = localDrug.instructionPDFURL
+                let deletedAt = Date.now
+                localDrug.deletedAt = deletedAt
+                localDrug.updatedAt = deletedAt
+                localDrug.instructionPDFURL = nil
+                do {
+                    try modelContext.save()
+                    if let pdfPath {
+                        do { try FileManager.default.removeItem(atPath: pdfPath) }
+                        catch { self.error = "药品已删除，但说明书文件清理失败：\(error.localizedDescription)" }
+                    }
+                    onChange()
+                    dismiss()
+                } catch {
+                    modelContext.rollback()
+                    self.error = error.localizedDescription
+                }
+            }
+        } message: {
+            Text("此操作无法撤销。已有用药计划会保留。")
+        }
+        .fileImporter(isPresented: $showingPDFPicker, allowedContentTypes: [.pdf], allowsMultipleSelection: false) { result in
+            Task {
+                do {
+                    guard let url = try result.get().first else { throw APIError.server("未选择 PDF 文件") }
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    isUploading = true
+                    let destination = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DrugInstructions", isDirectory: true)
+                    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+                    let localURL = destination.appendingPathComponent("\(drug.id)-\(url.lastPathComponent)")
+                    try Data(contentsOf: url).write(to: localURL, options: .atomic)
+                    guard let localDrug = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == drug.id }) else { throw APIError.server("药品已不存在") }
+                    localDrug.instructionPDFURL = localURL.path
+                    localDrug.updatedAt = .now
+                    try modelContext.save()
+                    onChange()
+                } catch { self.error = error.localizedDescription }
+                isUploading = false
+            }
+        }
+    }
+
+    @ViewBuilder private func detail(_ title: String, _ value: String?) -> some View {
+        if let value, !value.isEmpty { LabeledContent(title, value: value) }
+    }
+}
+
+struct DrugEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var drug: Drug
+    var onSave: (Drug) -> Void
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("通用名称", text: $drug.name)
+                TextField("商品名", text: optional(\.tradeName))
+                TextField("批准文号", text: optional(\.approvalNumber))
+                TextField("生产厂商", text: optional(\.companyCN))
+                TextField("剂型", text: optional(\.dosageForm))
+                Label(drug.dosageForm ?? "其他剂型", systemImage: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal)
+                TextField("规格", text: optional(\.specification))
+                TextField("半衰期（小时）", value: $drug.halflifeHours, format: .number)
+                TextField("达峰时间（小时）", value: $drug.tmaxHours, format: .number)
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("编辑药品")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await save() } } }
+            }
+        }
+    }
+
+    private func optional(_ keyPath: WritableKeyPath<Drug, String?>) -> Binding<String> {
+        Binding(get: { drug[keyPath: keyPath] ?? "" }, set: { drug[keyPath: keyPath] = $0.isEmpty ? nil : $0 })
+    }
+
+    private func save() async {
+        onSave(drug)
+        dismiss()
+    }
+}
+
+struct AddDrugView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    var onSave: (LocalDrug) -> Void
+    @State private var name = ""
+    @State private var tradeName = ""
+    @State private var dosageForm = ""
+    @State private var specification = ""
+    @State private var halflife = ""
+    @State private var tmax = ""
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("通用名称", text: $name)
+                TextField("商品名", text: $tradeName)
+                TextField("剂型（片剂、喷剂等）", text: $dosageForm)
+                Label(dosageForm.isEmpty ? "其他剂型" : dosageForm, systemImage: DosageFormIcon.symbol(dosageForm)).foregroundStyle(.teal)
+                TextField("规格", text: $specification)
+                TextField("半衰期（小时）", text: $halflife)
+                TextField("达峰时间（小时）", text: $tmax)
+                if let error { Text(error).foregroundStyle(.red) }
+            }.navigationTitle("添加药品").toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("添加") { Task { await save() } }.disabled(name.isEmpty) }
+            }
+        }
+    }
+
+    private func save() async {
+        let drug = LocalDrug(name: name, tradeName: tradeName.isEmpty ? nil : tradeName, dosageForm: dosageForm.isEmpty ? nil : dosageForm, specification: specification.isEmpty ? nil : specification, halflifeHours: Double(halflife), tmaxHours: Double(tmax))
+        modelContext.insert(drug)
+        do { try modelContext.save(); onSave(drug); dismiss() } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct DrugImporterView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    var onImport: () -> Void
+    @State private var showingPicker = false
+    @State private var status = "选择药品 CSV 或 XLSX 文件导入到本机"
+    @State private var isImporting = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                Image(systemName: "tablecells").font(.system(size: 40)).foregroundStyle(.teal)
+                Text(status)
+                if isImporting { ProgressView() }
+                Button("选择 CSV / XLSX 文件") { showingPicker = true }.buttonStyle(.borderedProminent).disabled(isImporting)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle("导入药品").toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        }
+        .fileImporter(isPresented: $showingPicker, allowedContentTypes: [.commaSeparatedText, .plainText, UTType(filenameExtension: "xlsx") ?? .data], allowsMultipleSelection: false) { result in
+            Task {
+                do {
+                    guard let url = try result.get().first else { throw APIError.server("未选择导入文件") }
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    isImporting = true
+                    let data = try Data(contentsOf: url)
+                    if url.pathExtension.lowercased() == "xlsx" {
+                        let count = try SpreadsheetDrugImporter.importXLSX(data, into: modelContext)
+                        status = "工作簿处理完成：\(count) 种药品已导入或补全"
+                    } else {
+                        let count = try CSVDrugImporter.importCSV(data, into: modelContext)
+                        status = "CSV 导入完成：\(count) 种药品"
+                    }
+                    onImport()
+                } catch { status = error.localizedDescription }
+                isImporting = false
+            }
+        }
+    }
+}
+
+struct CaseRecordsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalCaseRecord.date, order: .reverse) private var records: [LocalCaseRecord]
+    @State private var showingAdd = false
+    @State private var error: String?
+    var body: some View {
+        List {
+            if records.isEmpty { ContentUnavailableView("暂无病例", systemImage: "cross.case", description: Text("点右上角的加号，记录一次就诊。")) }
+            ForEach(records) { record in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(record.date.formatted(date: .abbreviated, time: .omitted) + (record.time.isEmpty ? "" : " · " + record.time)).font(.headline)
+                    Text([record.hospital, record.department, record.physician].filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                    if !record.chiefComplaint.isEmpty { Text("主诉：\(record.chiefComplaint)") }
+                    if !record.diagnosis.isEmpty { Text("诊断：\(record.diagnosis)") }
+                    if !record.prescriptions.isEmpty { Text("配药：\(record.prescriptions)") }
+                }
+                .swipeActions { Button("删除", role: .destructive) {
+                    modelContext.delete(record)
+                    do { try modelContext.save() }
+                    catch { modelContext.rollback(); self.error = error.localizedDescription }
+                } }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }.navigationTitle("就诊病例")
+            .toolbar { ToolbarItem(placement: .primaryAction) { Button { showingAdd = true } label: { Label("添加病例", systemImage: "plus") } } }
+            .sheet(isPresented: $showingAdd) { CaseEditorView { } }
+    }
+}
+
+struct CaseEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    var onSave: () -> Void
+    @State private var date = Date.now
+    @State private var time = Date.now
+    @State private var department = ""
+    @State private var chiefComplaint = ""
+    @State private var diagnosis = ""
+    @State private var prescriptions = ""
+    @State private var hospital = ""
+    @State private var physician = ""
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                DatePicker("日期", selection: $date, displayedComponents: .date)
+                DatePicker("时间", selection: $time, displayedComponents: .hourAndMinute)
+                TextField("科室", text: $department)
+                TextField("主诉", text: $chiefComplaint, axis: .vertical).lineLimit(2...5)
+                TextField("诊断", text: $diagnosis, axis: .vertical).lineLimit(2...5)
+                TextField("配药名录", text: $prescriptions, axis: .vertical).lineLimit(2...5)
+                TextField("医院名称", text: $hospital)
+                TextField("医师", text: $physician)
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("手动添加病例")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
+            }
+        }
+    }
+
+    private func save() {
+        let calendar = Calendar.current
+        let components = calendar.dateComponents([.hour, .minute], from: time)
+        let timeString = String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
+        modelContext.insert(LocalCaseRecord(date: date, time: timeString, department: department,
+            chiefComplaint: chiefComplaint, diagnosis: diagnosis, prescriptions: prescriptions,
+            hospital: hospital, physician: physician))
+        do { try modelContext.save(); onSave(); dismiss() }
+        catch { self.error = error.localizedDescription }
+    }
+}
+
+struct ProfileView: View {
+    var body: some View {
+        List {
+            Section("偏好设置") {
+                NavigationLink {
+                    DrugLibraryView()
+                } label: {
+                    Label("药品库", systemImage: "pills")
+                }
+                NavigationLink {
+                    SyncSettingsView()
+                } label: {
+                    Label("通知与同步", systemImage: "arrow.triangle.2.circlepath")
+                }
+                NavigationLink {
+                    DataPrivacyView()
+                } label: {
+                    Label("数据与隐私", systemImage: "hand.raised")
+                }
+            }
+            Section("Concenter") {
+                NavigationLink {
+                    AboutView()
+                } label: {
+                    Label("关于 Concenter", systemImage: "info.circle")
+                }
+            }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("我的")
+    }
+}
+
+struct SyncSettingsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query private var preferences: [LocalPreferences]
+    @State private var settings = AppSettings(notificationsEnabled: true)
+    @State private var error: String?
+    @State private var webDAVURL = ""
+    @State private var webDAVUsername = ""
+    @State private var webDAVPassword = ""
+    @State private var remotePath = "Concenter/concenter-sync.json"
+    @State private var remindersSyncEnabled = false
+    @State private var isSyncing = false
+    @State private var syncStatus: String?
+    @State private var deepSeekKey = ""
+    @State private var aiStatus: String?
+    @State private var isTestingAI = false
+
+    private var preference: LocalPreferences? { preferences.first }
+
+    var body: some View {
+        Form {
+                Section("用药通知") {
+                Toggle("用药通知", isOn: $settings.notificationsEnabled).onChange(of: settings.notificationsEnabled) { _, enabled in
+                    Task {
+                        if enabled, !(await ReminderService.requestPermission()) {
+                            self.error = "系统通知权限未开启。请在系统设置中允许 Concenter 发送通知。"
+                        }
+                        do {
+                            let item = preference ?? LocalPreferences()
+                            item.notificationsEnabled = enabled
+                            item.updatedAt = .now
+                            if preference == nil { modelContext.insert(item) }
+                            try modelContext.save()
+                            try await ReminderService.refresh(context: modelContext)
+                        } catch { self.error = error.localizedDescription }
+                    }
+                }
+            }
+            Section("药物安全") {
+                Toggle("添加药品时检查相互作用", isOn: Binding(
+                    get: { preference?.drugInteractionCheckEnabled ?? true },
+                    set: { enabled in
+                        let item = preference ?? LocalPreferences()
+                        item.drugInteractionCheckEnabled = enabled
+                        item.updatedAt = .now
+                        if preference == nil { modelContext.insert(item) }
+                        do { try modelContext.save() }
+                        catch { self.error = error.localizedDescription }
+                    }))
+                Text("启用后，添加药品时会询问是否将药名发送至 DeepSeek 检查。需先配置 API Key。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Apple 提醒事项") {
+                Toggle("同步到 Apple 提醒事项", isOn: $remindersSyncEnabled)
+                    .onChange(of: remindersSyncEnabled) { _, enabled in
+                        let item = preference ?? LocalPreferences()
+                        item.remindersSyncEnabled = enabled; item.updatedAt = .now
+                        if preference == nil { modelContext.insert(item) }
+                        do { try modelContext.save() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                Button { Task { await syncAppleReminders() } } label: {
+                    if isSyncing { ProgressView() } else { Label("立即同步提醒事项", systemImage: "checklist") }
+                }.disabled(isSyncing || !remindersSyncEnabled)
+            }
+            Section("WebDAV 跨设备同步") {
+                TextField("WebDAV 地址（https://…）", text: $webDAVURL)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).keyboardType(.URL)
+                    #endif
+                TextField("用户名", text: $webDAVUsername)
+                SecureField("密码 / 应用专用密码", text: $webDAVPassword)
+                TextField("远程文件路径", text: $remotePath)
+                Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、设置及说明书 PDF。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("保存 WebDAV 设置") { saveWebDAV() }
+                Button { Task { await syncWebDAV() } } label: {
+                    if isSyncing { ProgressView() } else { Label("立即同步到 WebDAV", systemImage: "arrow.triangle.2.circlepath") }
+                }.disabled(isSyncing || webDAVURL.isEmpty || remotePath.isEmpty)
+                if let last = preference?.lastSyncedAt {
+                    LabeledContent("上次 WebDAV 同步", value: last.formatted(date: .abbreviated, time: .shortened))
+                }
+                if let syncStatus { Text(syncStatus).font(.caption).foregroundStyle(.secondary) }
+            }
+            Section("DeepSeek 用药分析") {
+                SecureField("DeepSeek API Key", text: $deepSeekKey)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    #endif
+                Text("模型：DeepSeek-V4.1-Flash（deepseek-flash）。API Key 保存在系统钥匙串；病例和用药信息仅在你主动发起分析时发送到 DeepSeek。AI 输出用于参考，不能替代医生或药师判断。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("保存 DeepSeek API Key") { saveDeepSeekKey() }
+                Button { Task { await testDeepSeek() } } label: {
+                    if isTestingAI { ProgressView() } else { Label("测试 API 连接", systemImage: "network") }
+                }.disabled(isTestingAI || deepSeekKey.isEmpty)
+                if let aiStatus { Text(aiStatus).font(.caption).foregroundStyle(.secondary) }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("通知与同步")
+        .task {
+            settings.notificationsEnabled = preferences.first?.notificationsEnabled ?? true
+            remindersSyncEnabled = preferences.first?.remindersSyncEnabled ?? false
+            webDAVURL = preferences.first?.webDAVURL ?? ""
+            webDAVUsername = preferences.first?.webDAVUsername ?? ""
+            remotePath = preferences.first?.webDAVRemotePath ?? "Concenter/concenter-sync.json"
+            webDAVPassword = CredentialVault.load(account: credentialAccount)
+            deepSeekKey = CredentialVault.load(account: "deepseek-api-key")
+        }
+    }
+
+    private func saveWebDAV() {
+        do {
+            webDAVURL = webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            webDAVUsername = webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            try CredentialVault.save(webDAVPassword, account: credentialAccount)
+            let item = preference ?? LocalPreferences()
+            item.webDAVURL = webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            item.webDAVUsername = webDAVUsername; item.webDAVRemotePath = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            item.updatedAt = .now
+            if preference == nil { modelContext.insert(item) }
+            try modelContext.save(); syncStatus = "WebDAV 设置已保存"
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private var credentialAccount: String {
+        webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines) + "|" + webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func saveDeepSeekKey() {
+        do {
+            try CredentialVault.save(deepSeekKey.trimmingCharacters(in: .whitespacesAndNewlines), account: "deepseek-api-key")
+            aiStatus = deepSeekKey.isEmpty ? "API Key 已清除" : "API Key 已安全保存"
+        } catch { aiStatus = error.localizedDescription }
+    }
+
+    private func testDeepSeek() async {
+        isTestingAI = true; defer { isTestingAI = false }
+        do {
+            let response = try await DeepSeekService.request(prompt: "请只回复：DeepSeek 连接成功", apiKey: deepSeekKey)
+            aiStatus = "连接成功：\(response.prefix(120))"
+        } catch { aiStatus = error.localizedDescription }
+    }
+
+    private func syncWebDAV() async {
+        guard preference != nil else { error = "请先保存 WebDAV 设置"; return }
+        isSyncing = true; defer { isSyncing = false }
+        do {
+            guard let item = preference else { throw APIError.server("WebDAV 设置不存在") }
+            let account = item.webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines) + "|" + item.webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            let password = CredentialVault.load(account: account)
+            let date = try await WebDAVSyncService.synchronize(context: modelContext,
+                config: WebDAVConfig(baseURL: item.webDAVURL, username: item.webDAVUsername, password: password, remotePath: item.webDAVRemotePath))
+            item.lastSyncedAt = .now; try modelContext.save()
+            syncStatus = "同步完成：\(date)（按最后修改时间合并）"; error = nil
+        } catch { syncStatus = error.localizedDescription }
+    }
+
+    private func syncAppleReminders() async {
+        isSyncing = true; defer { isSyncing = false }
+        do {
+            let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
+            syncStatus = try await AppleRemindersService.sync(schedules)
+            error = nil
+        } catch { syncStatus = error.localizedDescription }
+    }
+}
+
+struct DataPrivacyView: View {
+    var body: some View {
+        List {
+            Section("本机数据") {
+                Label("数据默认保存在本机", systemImage: "iphone.gen3")
+                Text("提醒、药品和打卡记录保存在此设备。应用不会在后台上传数据。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            Section("WebDAV 同步") {
+                Text("开启 WebDAV 后，药品、提醒、打卡、设置及说明书 PDF 会上传到你配置的服务器。建议使用 HTTPS 和专用应用密码。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Label("WebDAV 密码保存在系统钥匙串", systemImage: "key.horizontal")
+            }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("数据与隐私")
+    }
+}
+
+struct AboutView: View {
+    var body: some View {
+        List {
+            Section {
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Concenter").font(.headline)
+                        Text("用药管理与提醒").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "cross.case.fill").font(.title2).foregroundStyle(.tint)
+                }
+                .padding(.vertical, 8)
+            }
+            Section("版本") {
+                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")
+                LabeledContent("构建版本", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1")
+            }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("关于")
+    }
+}
+
+extension Color {
+    init(uiColorOrNS color: PlatformColor) { self.init(platformColor: color) }
+}
+
+private extension View {
+    @ViewBuilder func nativeGroupedListStyle() -> some View {
+        #if os(iOS)
+        self.listStyle(.insetGrouped)
+        #else
+        self.listStyle(.inset)
+        #endif
+    }
+}
+
+#if os(macOS)
+import AppKit
+typealias PlatformColor = NSColor
+private extension Color { init(platformColor: NSColor) { self.init(nsColor: platformColor) } }
+#else
+import UIKit
+typealias PlatformColor = UIColor
+private extension Color { init(platformColor: UIColor) { self.init(uiColor: platformColor) } }
+#endif
+
+#Preview { ContentView() }

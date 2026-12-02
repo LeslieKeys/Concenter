@@ -1,0 +1,341 @@
+import Foundation
+import SwiftData
+import UniformTypeIdentifiers
+import Compression
+
+enum APIError: LocalizedError {
+    case server(String)
+    var errorDescription: String? {
+        if case .server(let message) = self { return message }
+        return nil
+    }
+}
+
+enum CSVDrugImporter {
+    static func importCSV(_ data: Data, into context: ModelContext) throws -> Int {
+        guard var text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else {
+            throw APIError.server("无法读取文件编码，请将 CSV 保存为 UTF-8")
+        }
+        text = text.replacingOccurrences(of: "\u{FEFF}", with: "")
+        let rows = parse(text)
+        guard let headers = rows.first, rows.count > 1 else { throw APIError.server("CSV 文件没有可导入的数据") }
+        var imported = 0
+        for cells in rows.dropFirst() {
+            var values: [String: String] = [:]
+            for (index, header) in headers.enumerated() where values[header] == nil {
+                values[header] = cells.indices.contains(index) ? cells[index] : ""
+            }
+            func value(_ hints: [String]) -> String? {
+                guard let key = values.keys.first(where: { candidate in hints.contains(where: { candidate.localizedCaseInsensitiveContains($0) }) }),
+                      let result = values[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !result.isEmpty else { return nil }
+                return result
+            }
+            guard let name = value(["产品名称", "通用名称", "药品名称", "名称", "name"]) else { continue }
+            func number(_ hints: [String]) -> Double? { value(hints).flatMap(Double.init) }
+            context.insert(LocalDrug(name: name,
+                tradeName: value(["商品名", "trade"]), approvalNumber: value(["批准文号", "approval"]),
+                companyCN: value(["公司名称中文", "公司"]), companyEN: value(["公司名称英文"]),
+                mahCN: value(["上市许可持有人中文"]), mahEN: value(["上市许可持有人英文"]),
+                dosageForm: value(["剂型"]), specification: value(["规格"]),
+                drugCode: value(["药品编码", "编码"]), drugCodeRemark: value(["编码备注"]),
+                halflifeHours: number(["半衰期"]), tmaxHours: number(["达峰", "最高疗效", "tmax"])))
+            imported += 1
+        }
+        try context.save()
+        return imported
+    }
+
+    static func parse(_ text: String) -> [[String]] {
+        var rows: [[String]] = []; var row: [String] = []; var field = ""; var quoted = false
+        let characters = Array(text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")); var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            if character == "\"" {
+                if quoted, index + 1 < characters.count, characters[index + 1] == "\"" { field.append("\""); index += 1 }
+                else { quoted.toggle() }
+            } else if character == "," && !quoted { row.append(field.trimmingCharacters(in: .whitespacesAndNewlines)); field = "" }
+            else if (character == "\n" || character == "\r") && !quoted {
+                if character == "\r", index + 1 < characters.count, characters[index + 1] == "\n" { index += 1 }
+                row.append(field.trimmingCharacters(in: .whitespacesAndNewlines)); field = ""
+                if row.contains(where: { !$0.isEmpty }) { rows.append(row) }; row = []
+            } else { field.append(character) }
+            index += 1
+        }
+        row.append(field.trimmingCharacters(in: .whitespacesAndNewlines))
+        if row.contains(where: { !$0.isEmpty }) { rows.append(row) }
+        return rows
+    }
+}
+
+enum SpreadsheetDrugImporter {
+    static func importXLSX(_ data: Data, into context: ModelContext) throws -> Int {
+        let extractor = XLSXExtractor(data: data)
+        let rows = try extractor.rows()
+        guard let headers = rows.first, headers.count >= 6 else { throw APIError.server("工作簿至少需要名称、商品名、剂型、规格、半衰期、达峰时间六列") }
+        guard rows.count > 1 else { return 0 }
+        var inserted = 0
+        let existing = try context.fetch(FetchDescriptor<LocalDrug>())
+        for cells in rows.dropFirst() {
+            func cell(_ index: Int) -> String? {
+                guard cells.indices.contains(index) else { return nil }
+                let value = cells[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                return value.isEmpty ? nil : value
+            }
+            guard let name = cell(0) else { continue }
+            let trade = cell(1), form = cell(2), specification = cell(3)
+            func hours(_ value: String?) -> Double? {
+                guard let value else { return nil }
+                let normalized = value.replacingOccurrences(of: ",", with: ".")
+                let number = normalized.split(whereSeparator: { !$0.isNumber && $0 != "." && $0 != "-" }).first
+                    .flatMap { Double($0) }
+                guard let number, number > 0 else { return nil }
+                let suffix = normalized.lowercased()
+                if suffix.contains("分钟") || suffix.contains("min") { return number / 60 }
+                if suffix.contains("天") || suffix.contains("day") { return number * 24 }
+                return number
+            }
+            let half = hours(cell(4)), peak = hours(cell(5))
+            let match = existing.first { $0.deletedAt == nil && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame && ($0.tradeName ?? "") == (trade ?? "") }
+            if let match {
+                if match.dosageForm == nil { match.dosageForm = form }
+                if match.specification == nil { match.specification = specification }
+                if match.halflifeHours == nil { match.halflifeHours = half }
+                if match.tmaxHours == nil { match.tmaxHours = peak }
+                match.updatedAt = .now
+            } else {
+                context.insert(LocalDrug(name: name, tradeName: trade, dosageForm: form, specification: specification,
+                                         halflifeHours: half, tmaxHours: peak))
+            }
+            inserted += 1
+        }
+        try context.save()
+        return inserted
+    }
+}
+
+private struct XLSXExtractor {
+    let data: Data
+
+    func rows() throws -> [[String]] {
+        guard data.count <= 32 * 1024 * 1024 else { throw APIError.server("XLSX 文件超过 32 MB，无法导入") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("concenter-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = root.appendingPathComponent("input.zip")
+        try data.write(to: archive)
+        try ZIPArchive.extract(data: data, to: root)
+        let shared = try sharedStrings(at: root.appendingPathComponent("xl/sharedStrings.xml"))
+        let sheetURL = root.appendingPathComponent("xl/worksheets/sheet1.xml")
+        guard FileManager.default.fileExists(atPath: sheetURL.path) else { throw APIError.server("工作簿不包含第一个工作表") }
+        let parser = SheetXMLParser(shared: shared)
+        let xml = XMLParser(contentsOf: sheetURL)
+        guard let xml else { throw APIError.server("无法读取 Excel 工作表") }
+        xml.delegate = parser
+        guard xml.parse() else { throw APIError.server(xml.parserError?.localizedDescription ?? "Excel XML 解析失败") }
+        return parser.rows
+    }
+
+    private func sharedStrings(at url: URL) throws -> [String] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let parser = SharedStringsXMLParser()
+        let xml = XMLParser(contentsOf: url)
+        guard let xml else { return [] }
+        xml.delegate = parser
+        guard xml.parse() else { throw APIError.server("Excel 字符串表解析失败") }
+        return parser.values
+    }
+}
+
+private enum ZIPArchive {
+    private static let maximumEntries = 512
+    private static let maximumEntrySize = 64 * 1024 * 1024
+    private static let maximumTotalSize = 128 * 1024 * 1024
+
+    static func extract(data: Data, to root: URL) throws {
+        let bytes = [UInt8](data)
+        let eocd = max(0, bytes.count - 65_557)
+        guard let end = (eocd..<max(eocd, bytes.count - 3)).reversed().first(where: { bytes[$0] == 0x50 && bytes[$0+1] == 0x4b && bytes[$0+2] == 0x05 && bytes[$0+3] == 0x06 }) else {
+            throw APIError.server("XLSX 压缩目录无效")
+        }
+        let count = Int(u16(bytes, end + 10))
+        guard count <= maximumEntries else { throw APIError.server("XLSX 包含过多文件") }
+        var cursor = Int(u32(bytes, end + 16))
+        var totalOutputSize = 0
+        for _ in 0..<count {
+            guard cursor + 46 <= bytes.count, u32(bytes, cursor) == 0x02014b50 else { throw APIError.server("XLSX 压缩目录已损坏") }
+            let method = u16(bytes, cursor + 10)
+            let compressedSize = Int(u32(bytes, cursor + 20))
+            let uncompressedSize = Int(u32(bytes, cursor + 24))
+            let nameLength = Int(u16(bytes, cursor + 28)), extraLength = Int(u16(bytes, cursor + 30)), commentLength = Int(u16(bytes, cursor + 32))
+            let localOffset = Int(u32(bytes, cursor + 42))
+            guard cursor + 46 + nameLength + extraLength + commentLength <= bytes.count,
+                  uncompressedSize <= maximumEntrySize,
+                  totalOutputSize <= maximumTotalSize - uncompressedSize else {
+                throw APIError.server("XLSX 解压内容超过大小限制或压缩目录无效")
+            }
+            let path = String(bytes: bytes[(cursor + 46)..<(cursor + 46 + nameLength)], encoding: .utf8) ?? ""
+            totalOutputSize += uncompressedSize
+            cursor += 46 + nameLength + extraLength + commentLength
+            guard !path.hasPrefix("/"), !path.split(separator: "/").contains(".."), localOffset + 30 <= bytes.count,
+                  u32(bytes, localOffset) == 0x04034b50 else { continue }
+            let localName = Int(u16(bytes, localOffset + 26)), localExtra = Int(u16(bytes, localOffset + 28))
+            let start = localOffset + 30 + localName + localExtra
+            guard start >= 0, compressedSize >= 0, start <= bytes.count, compressedSize <= bytes.count - start else { throw APIError.server("XLSX 文件内容截断") }
+            let compressed = Data(bytes[start..<(start + compressedSize)])
+            let output: Data
+            switch method {
+            case 0: output = compressed
+            case 8: output = try inflate(compressed)
+            default: continue
+            }
+            guard output.count == uncompressedSize else { throw APIError.server("XLSX 解压后的文件大小不匹配") }
+            let destination = root.appendingPathComponent(path).standardizedFileURL
+            guard destination.path.hasPrefix(root.standardizedFileURL.path + "/") else { continue }
+            if path.hasSuffix("/") { try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true) }
+            else {
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try output.write(to: destination, options: .atomic)
+            }
+        }
+    }
+
+    private static func inflate(_ input: Data) throws -> Data {
+        var capacity = max(input.count * 4, 4096)
+        while capacity <= 64 * 1024 * 1024 {
+            var output = Data(count: capacity)
+            let written = output.withUnsafeMutableBytes { destination in
+                input.withUnsafeBytes { source in
+                    compression_decode_buffer(destination.bindMemory(to: UInt8.self).baseAddress!, capacity,
+                        source.bindMemory(to: UInt8.self).baseAddress!, input.count, nil, COMPRESSION_ZLIB)
+                }
+            }
+            if written > 0 { output.removeSubrange(written..<output.count); return output }
+            capacity *= 2
+        }
+        throw APIError.server("XLSX 解压失败或内容过大")
+    }
+    private static func u16(_ bytes: [UInt8], _ offset: Int) -> UInt16 { UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8 }
+    private static func u32(_ bytes: [UInt8], _ offset: Int) -> UInt32 { UInt32(u16(bytes, offset)) | UInt32(u16(bytes, offset + 2)) << 16 }
+}
+
+private final class SharedStringsXMLParser: NSObject, XMLParserDelegate {
+    var values: [String] = []
+    private var current = ""
+    private var inString = false
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String]) {
+        if name == "si" { current = ""; inString = true }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { if inString { current += string } }
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName qName: String?) {
+        if name == "si" { values.append(current); inString = false }
+    }
+}
+
+private final class SheetXMLParser: NSObject, XMLParserDelegate {
+    let shared: [String]
+    var rows: [[String]] = []
+    private var cells: [Int: String] = [:]
+    private var cellIndex = 0
+    private var cellType = ""
+    private var value = ""
+    private var inValue = false
+    init(shared: [String]) { self.shared = shared }
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String]) {
+        if name == "row" { cells = [:] }
+        if name == "c" {
+            cellType = attributes["t"] ?? ""
+            let reference = attributes["r"] ?? "A1"
+            cellIndex = Self.columnIndex(reference)
+            value = ""
+        }
+        if name == "v" || name == "t" { inValue = true }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { if inValue { value += string } }
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName qName: String?) {
+        if name == "v" || name == "t" {
+            inValue = false
+            if cellType == "inlineStr" && name == "t" { cells[cellIndex, default: ""] += value; value = "" }
+        }
+        if name == "c" {
+            if cellType == "s", let index = Int(value), shared.indices.contains(index) { cells[cellIndex] = shared[index] }
+            else if cellType == "inlineStr" { if cells[cellIndex] == nil { cells[cellIndex] = value } }
+            else { cells[cellIndex] = value }
+        }
+        if name == "row", let maxColumn = cells.keys.max() {
+            rows.append((0...maxColumn).map { cells[$0] ?? "" })
+        }
+    }
+    private static func columnIndex(_ reference: String) -> Int {
+        var result = 0
+        for scalar in reference.unicodeScalars.prefix(while: { CharacterSet.letters.contains($0) }) {
+            let value = scalar.value
+            let upper = (97...122).contains(value) ? value - 32 : value
+            result = result * 26 + Int(upper - 64)
+        }
+        return max(0, result - 1)
+    }
+}
+
+enum CaseCSVImporter {
+    static let fields = ["日期", "时间", "科室", "主诉", "诊断", "配药名录", "医院名称", "医师"]
+    static func importCSV(_ data: Data, into context: ModelContext) throws -> Int {
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else {
+            throw APIError.server("无法读取病例 CSV 编码")
+        }
+        let rows = CSVDrugImporter.parse(text.replacingOccurrences(of: "\u{FEFF}", with: ""))
+        guard let headers = rows.first, rows.count > 1 else { throw APIError.server("病例文件没有数据行") }
+        func index(_ hints: [String]) -> Int? { headers.firstIndex { header in hints.contains { header.localizedCaseInsensitiveContains($0) } } }
+        let indexes = [index(["日期", "就诊日期"]), index(["时间", "就诊时间"]), index(["科室"]), index(["主诉"]), index(["诊断"]), index(["配药名录", "处方", "药品"]), index(["医院名称", "医院"]), index(["医师", "医生"])]
+        let records = try rows.dropFirst().map { row -> LocalCaseRecord in
+            func value(_ i: Int) -> String { guard let column = indexes[i], row.indices.contains(column) else { return "" }; return row[column].trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let date = parseDate(value(0)) else {
+                throw APIError.server("病例 CSV 日期无效或缺失：\(value(0).isEmpty ? "空日期" : value(0))。未保存本次导入，请检查日期格式。")
+            }
+            return LocalCaseRecord(date: date, time: value(1), department: value(2), chiefComplaint: value(3), diagnosis: value(4), prescriptions: value(5), hospital: value(6), physician: value(7))
+        }
+        records.forEach(context.insert)
+        try context.save()
+        return records.count
+    }
+    private static func parseDate(_ value: String) -> Date? {
+        for format in ["yyyy-MM-dd", "yyyy/MM/dd", "yyyy年M月d日", "MM/dd/yyyy"] {
+            let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN"); formatter.timeZone = .current; formatter.dateFormat = format
+            if let date = formatter.date(from: value) { return date }
+        }
+        return nil
+    }
+}
+
+struct DeepSeekService {
+    static func request(prompt: String, apiKey: String) async throws -> String {
+        guard let url = URL(string: "https://api.deepseek.com/chat/completions"), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw APIError.server("请先填写 DeepSeek API Key")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": "deepseek-flash", "messages": [["role": "user", "content": prompt]], "stream": false, "max_tokens": 1200])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let response = response as? HTTPURLResponse else { throw APIError.server("DeepSeek 未返回有效响应") }
+        guard (200..<300).contains(response.statusCode) else {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw APIError.server("DeepSeek 请求失败（HTTP \(response.statusCode)）：\(body.prefix(300))")
+        }
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let choices = object?["choices"] as? [[String: Any]]
+        let message = choices?.first?["message"] as? [String: Any]
+        guard let content = message?["content"] as? String else { throw APIError.server("DeepSeek 响应格式不正确") }
+        return content
+    }
+}
+
+extension ISO8601DateFormatter {
+    static var concenterDate: ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
+        return formatter
+    }
+}
