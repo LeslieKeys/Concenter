@@ -19,29 +19,38 @@ enum CSVDrugImporter {
         text = text.replacingOccurrences(of: "\u{FEFF}", with: "")
         let rows = parse(text)
         guard let headers = rows.first, rows.count > 1 else { throw APIError.server("CSV 文件没有可导入的数据") }
+        func normalize(_ header: String) -> String {
+            header.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+                .replacingOccurrences(of: "-", with: "")
+        }
+        let normalizedHeaders = headers.map(normalize)
         var imported = 0
         for cells in rows.dropFirst() {
-            var values: [String: String] = [:]
-            for (index, header) in headers.enumerated() where values[header] == nil {
-                values[header] = cells.indices.contains(index) ? cells[index] : ""
-            }
             func value(_ hints: [String]) -> String? {
-                guard let key = values.keys.first(where: { candidate in hints.contains(where: { candidate.localizedCaseInsensitiveContains($0) }) }),
-                      let result = values[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !result.isEmpty else { return nil }
-                return result
+                for hint in hints {
+                    let normalized = normalize(hint)
+                    guard let column = normalizedHeaders.firstIndex(where: { $0 == normalized }) ??
+                        normalizedHeaders.firstIndex(where: { $0.contains(normalized) }),
+                        let result = cells.indices.contains(column) ? cells[column].trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+                        !result.isEmpty else { continue }
+                    return result
+                }
+                return nil
             }
-            guard let name = value(["产品名称", "通用名称", "药品名称", "名称", "name"]) else { continue }
+            guard let name = value(["产品名称", "通用名称", "药品名称", "名称", "name", "generic name", "product name", "drug name"]) else { continue }
             func number(_ hints: [String]) -> Double? { value(hints).flatMap(Double.init) }
             context.insert(LocalDrug(name: name,
-                tradeName: value(["商品名", "trade"]), approvalNumber: value(["批准文号", "approval"]),
-                companyCN: value(["公司名称中文", "公司"]), companyEN: value(["公司名称英文"]),
-                mahCN: value(["上市许可持有人中文"]), mahEN: value(["上市许可持有人英文"]),
-                dosageForm: value(["剂型"]), specification: value(["规格"]),
-                drugCode: value(["药品编码", "编码"]), drugCodeRemark: value(["编码备注"]),
-                halflifeHours: number(["半衰期"]), tmaxHours: number(["达峰", "最高疗效", "tmax"])))
+                tradeName: value(["商品名", "trade name", "brand name"]), approvalNumber: value(["批准文号", "approval number", "approval no"]),
+                companyCN: value(["公司名称中文", "生产厂商", "manufacturer", "公司", "company"]), companyEN: value(["公司名称英文", "company en"]),
+                mahCN: value(["上市许可持有人中文", "许可持有人"]), mahEN: value(["上市许可持有人英文", "mah en"]),
+                dosageForm: value(["剂型", "dosage form", "form"]), specification: value(["规格", "specification", "strength"]),
+                drugCode: value(["药品编码", "drug code", "编码"]), drugCodeRemark: value(["编码备注", "code remark"]),
+                halflifeHours: number(["半衰期", "half-life", "halflife"]), tmaxHours: number(["达峰", "最高疗效", "tmax", "time to peak"])))
             imported += 1
         }
-        try context.save()
+        do { try context.save() }
+        catch { context.rollback(); throw error }
         return imported
     }
 
@@ -108,7 +117,8 @@ enum SpreadsheetDrugImporter {
             }
             inserted += 1
         }
-        try context.save()
+        do { try context.save() }
+        catch { context.rollback(); throw error }
         return inserted
     }
 }
@@ -284,7 +294,18 @@ enum CaseCSVImporter {
         }
         let rows = CSVDrugImporter.parse(text.replacingOccurrences(of: "\u{FEFF}", with: ""))
         guard let headers = rows.first, rows.count > 1 else { throw APIError.server("病例文件没有数据行") }
-        func index(_ hints: [String]) -> Int? { headers.firstIndex { header in hints.contains { header.localizedCaseInsensitiveContains($0) } } }
+        func normalize(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+                .replacingOccurrences(of: "-", with: "")
+        }
+        let normalizedHeaders = headers.map(normalize)
+        func index(_ hints: [String]) -> Int? {
+            for hint in hints {
+                if let match = normalizedHeaders.firstIndex(of: normalize(hint)) { return match }
+            }
+            return nil
+        }
         let indexes = [index(["日期", "就诊日期"]), index(["时间", "就诊时间"]), index(["科室"]), index(["主诉"]), index(["诊断"]), index(["配药名录", "处方", "药品"]), index(["医院名称", "医院"]), index(["医师", "医生"])]
         let records = try rows.dropFirst().map { row -> LocalCaseRecord in
             func value(_ i: Int) -> String { guard let column = indexes[i], row.indices.contains(column) else { return "" }; return row[column].trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -294,13 +315,16 @@ enum CaseCSVImporter {
             return LocalCaseRecord(date: date, time: value(1), department: value(2), chiefComplaint: value(3), diagnosis: value(4), prescriptions: value(5), hospital: value(6), physician: value(7))
         }
         records.forEach(context.insert)
-        try context.save()
+        do { try context.save() }
+        catch { context.rollback(); throw error }
         return records.count
     }
     private static func parseDate(_ value: String) -> Date? {
         for format in ["yyyy-MM-dd", "yyyy/MM/dd", "yyyy年M月d日", "MM/dd/yyyy"] {
-            let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN"); formatter.timeZone = .current; formatter.dateFormat = format
-            if let date = formatter.date(from: value) { return date }
+            let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN"); formatter.timeZone = .current
+            formatter.isLenient = false
+            formatter.dateFormat = format
+            if let date = formatter.date(from: value), formatter.string(from: date) == value { return date }
         }
         return nil
     }
