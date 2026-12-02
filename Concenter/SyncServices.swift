@@ -75,8 +75,11 @@ enum WebDAVSyncService {
                 throw SyncError.message("WebDAV 写入返回 409，尝试创建远程父目录后仍失败。请检查远程路径是否正确、父目录是否可创建，以及服务商是否要求使用专用 WebDAV 根地址。原始错误：\(retryError.localizedDescription)")
             }
         }
-        try await apply(merged, context: context)
-        try context.save()
+        do { try await apply(merged, context: context) }
+        catch {
+            context.rollback()
+            throw error
+        }
         return merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
     }
 
@@ -138,13 +141,27 @@ enum WebDAVSyncService {
             }
         }
         let preferences = local.preferences.updatedAt >= remote.preferences.updatedAt ? local.preferences : remote.preferences
-        var pdfs = remote.pdfs; for (name, file) in local.pdfs { pdfs[name] = file }
+        var pdfs: [String: String] = [:]
+        for drug in drugs {
+            guard let filename = drug.pdfFilename else { continue }
+            let localDrug = local.drugs.first { $0.id == drug.id }
+            let remoteDrug = remote.drugs.first { $0.id == drug.id }
+            let remoteIsNewer: Bool
+            if let localDrug, let remoteDrug { remoteIsNewer = remoteDrug.updatedAt > localDrug.updatedAt }
+            else { remoteIsNewer = localDrug == nil && remoteDrug != nil }
+            let source = remoteIsNewer ? remote : local
+            if let file = source.pdfs[filename] ?? local.pdfs[filename] ?? remote.pdfs[filename] {
+                pdfs[filename] = file
+            }
+        }
         let referenced = Set(drugs.filter { $0.deletedAt == nil }.compactMap(\.pdfFilename))
         pdfs = pdfs.filter { referenced.contains($0.key) }
         return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: drugs, schedules: schedules, logs: logs, preferences: preferences, pdfs: pdfs)
     }
 
     private static func apply(_ package: SyncPackage, context: ModelContext) async throws {
+        var filesToDelete: [String] = []
+        var filesCreated: [String] = []
         let currentDrugs = try context.fetch(FetchDescriptor<LocalDrug>())
         for item in package.drugs {
             if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
@@ -155,8 +172,7 @@ enum WebDAVSyncService {
                 drug.updatedAt = item.updatedAt
                 drug.instructionPDFURL = nil
                 if drug.modelContext == nil { context.insert(drug) }
-                try context.save()
-                if let path { try FileManager.default.removeItem(atPath: path) }
+                if let path { filesToDelete.append(path) }
                 continue
             }
             if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
@@ -164,8 +180,13 @@ enum WebDAVSyncService {
             if let filename = item.pdfFilename, let encoded = package.pdfs[filename], let data = Data(base64Encoded: encoded) {
                 let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DrugInstructions", isDirectory: true)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let url = directory.appendingPathComponent(URL(fileURLWithPath: filename).lastPathComponent)
-                try data.write(to: url, options: .atomic); pdfPath = url.path
+                let leaf = URL(fileURLWithPath: filename).lastPathComponent
+                let url = directory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
+                try data.write(to: url, options: .atomic)
+                filesCreated.append(url.path)
+                pdfPath = url.path
+            } else if let current = currentDrugs.first(where: { $0.id == item.id }) {
+                pdfPath = current.instructionPDFURL
             } else { pdfPath = nil }
             let values = (name: item.name, trade: item.tradeName, approval: item.approvalNumber, company: item.companyCN,
                 companyEN: item.companyEN, mah: item.mahCN, mahEN: item.mahEN, form: item.dosageForm, specification: item.specification,
@@ -177,7 +198,7 @@ enum WebDAVSyncService {
                 drug.specification = values.specification; drug.drugCode = values.code; drug.drugCodeRemark = values.remark
                 drug.halflifeHours = values.half; drug.tmaxHours = values.peak; drug.instructionPDFURL = values.pdf; drug.updatedAt = values.date
                 drug.deletedAt = nil
-                if let previousPDFPath, previousPDFPath != values.pdf { try FileManager.default.removeItem(atPath: previousPDFPath) }
+                if let previousPDFPath, previousPDFPath != values.pdf { filesToDelete.append(previousPDFPath) }
             } else {
                 context.insert(LocalDrug(id: item.id, name: values.name, tradeName: values.trade, approvalNumber: values.approval,
                     companyCN: values.company, companyEN: values.companyEN, mahCN: values.mah, mahEN: values.mahEN, dosageForm: values.form,
@@ -227,7 +248,14 @@ enum WebDAVSyncService {
         } else if preferences == nil {
             context.insert(LocalPreferences(notificationsEnabled: package.preferences.notificationsEnabled, remindersSyncEnabled: package.preferences.remindersSyncEnabled, updatedAt: package.preferences.updatedAt))
         }
-        try await ReminderService.refresh(context: context)
+        do { try context.save() }
+        catch {
+            context.rollback()
+            for path in filesCreated { try? FileManager.default.removeItem(atPath: path) }
+            throw error
+        }
+        for path in Set(filesToDelete) { try? FileManager.default.removeItem(atPath: path) }
+        try? await ReminderService.refresh(context: context)
     }
 
     private static func resourceURL(base: URL, path: String) throws -> URL {
@@ -281,67 +309,62 @@ enum WebDAVSyncService {
     }
 }
 
-enum AppleRemindersService {
+enum AppleCalendarService {
     static func scheduleID(in notes: String?) -> Int? {
         guard let line = notes?.components(separatedBy: .newlines).first,
-              line.hasPrefix("concenter-schedule:") else { return nil }
-        return Int(line.dropFirst("concenter-schedule:".count))
+              line.hasPrefix("concenter-calendar-schedule:") else { return nil }
+        return Int(line.dropFirst("concenter-calendar-schedule:".count))
     }
 
     static func sync(_ schedules: [LocalSchedule]) async throws -> String {
         let store = EKEventStore()
         let granted: Bool
-        if #available(iOS 17.0, macOS 14.0, visionOS 1.0, *) { granted = try await store.requestFullAccessToReminders() }
-        else { granted = try await store.requestAccess(to: .reminder) }
-        guard granted else { throw SyncError.message("没有获得 Apple 提醒事项访问权限") }
+        if #available(iOS 17.0, macOS 14.0, visionOS 1.0, *) { granted = try await store.requestFullAccessToEvents() }
+        else { granted = try await store.requestAccess(to: .event) }
+        guard granted else { throw SyncError.message("没有获得 Apple 日历访问权限") }
         let calendar: EKCalendar
-        if let existingCalendar = store.calendars(for: .reminder).first(where: { $0.title == "Concenter" }) {
+        if let existingCalendar = store.calendars(for: .event).first(where: { $0.title == "Concenter" }) {
             calendar = existingCalendar
         } else {
-            let value = EKCalendar(for: .reminder, eventStore: store); value.title = "Concenter"
-            value.source = store.defaultCalendarForNewReminders()?.source ?? store.sources.first(where: { $0.sourceType == .local })
-            guard value.source != nil else { throw SyncError.message("找不到可用于创建提醒事项的日历账户") }
+            let value = EKCalendar(for: .event, eventStore: store); value.title = "Concenter"
+            value.source = store.defaultCalendarForNewEvents?.source ?? store.sources.first(where: { $0.sourceType == .local })
+            guard value.source != nil else { throw SyncError.message("找不到可用于创建事件的日历账户") }
             try store.saveCalendar(value, commit: true)
             calendar = value
         }
-        let existing: [EKReminder] = await withCheckedContinuation { continuation in
-            store.fetchReminders(matching: store.predicateForReminders(in: [calendar])) { reminders in
-                continuation.resume(returning: reminders ?? [])
-            }
-        }
-        var byID: [String: EKReminder] = [:]
+        let start = Date.now.addingTimeInterval(-7 * 24 * 60 * 60)
+        let end = Date.now.addingTimeInterval(3 * 365 * 24 * 60 * 60)
+        let existing = store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: [calendar]))
+        var byID: [String: EKEvent] = [:]
         let activeIDs = Set(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.notificationEnabled }.map(\.id))
-        for reminder in existing {
-            guard let id = scheduleID(in: reminder.notes) else { continue }
-            guard activeIDs.contains(id) else { try store.remove(reminder, commit: true); continue }
+        for event in existing {
+            guard let id = scheduleID(in: event.notes) else { continue }
+            guard activeIDs.contains(id) else { try store.remove(event, span: .futureEvents, commit: true); continue }
             let key = String(id)
-            if byID[key] != nil { try store.remove(reminder, commit: true) }
-            else { byID[key] = reminder }
+            if byID[key] != nil { try store.remove(event, span: .futureEvents, commit: true) }
+            else { byID[key] = event }
         }
         for schedule in schedules {
             let key = String(schedule.id)
             guard schedule.deletedAt == nil, !schedule.isArchived, schedule.notificationEnabled else { continue }
             guard let next = schedule.nextOccurrence(after: .now) else {
-                if let old = byID[key] { try store.remove(old, commit: true) }
+                if let old = byID[key] { try store.remove(old, span: .futureEvents, commit: true) }
                 continue
             }
-            let reminder = byID[key] ?? EKReminder(eventStore: store)
-            reminder.calendar = calendar; reminder.title = "用药：\(schedule.drugName)"
-            reminder.notes = "concenter-schedule:\(key)\n剂量：\(schedule.dosage)\n规格：\(schedule.specification)"
-            configure(reminder, schedule: schedule, next: next)
-            try store.save(reminder, commit: true)
+            let event = byID[key] ?? EKEvent(eventStore: store)
+            event.calendar = calendar
+            event.title = "用药：\(schedule.drugName)（\(schedule.dosage)）"
+            event.notes = "concenter-calendar-schedule:\(key)\n规格：\(schedule.specification)"
+            configure(event, schedule: schedule, next: next)
+            try store.save(event, span: .futureEvents, commit: true)
         }
-        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.nextOccurrence(after: .now) != nil }.count) 条提醒"
+        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.notificationEnabled && $0.nextOccurrence(after: .now) != nil }.count) 个日历事件"
     }
 
-    static func configure(_ reminder: EKReminder, schedule: LocalSchedule, next: Date, calendar: Calendar = .current) {
-        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: next)
-        components.calendar = calendar
-        components.timeZone = calendar.timeZone
-        reminder.isCompleted = false
-        reminder.startDateComponents = components
-        reminder.dueDateComponents = components
-        reminder.alarms = [EKAlarm(relativeOffset: 0)]
+    static func configure(_ event: EKEvent, schedule: LocalSchedule, next: Date, calendar: Calendar = .current) {
+        event.startDate = next
+        event.endDate = next.addingTimeInterval(15 * 60)
+        event.alarms = [EKAlarm(relativeOffset: 0)]
         let weekdays = schedule.weekdaySet.isEmpty ? Set(1...7) : schedule.weekdaySet
         let days = weekdays.sorted().compactMap { day -> EKRecurrenceDayOfWeek? in
             guard let weekday = EKWeekday(rawValue: ReminderService.calendarWeekday(day)) else { return nil }
@@ -350,7 +373,7 @@ enum AppleRemindersService {
         let end = schedule.endDate.flatMap { LocalSchedule.localDate($0, calendar: calendar) }
             .flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }
             .map { EKRecurrenceEnd(end: $0.addingTimeInterval(-1)) }
-        reminder.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, daysOfTheWeek: days,
+        event.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, daysOfTheWeek: days,
             daysOfTheMonth: nil, monthsOfTheYear: nil, weeksOfTheYear: nil, daysOfTheYear: nil, setPositions: nil, end: end)]
     }
 }

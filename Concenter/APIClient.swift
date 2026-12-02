@@ -84,6 +84,16 @@ enum SpreadsheetDrugImporter {
         guard rows.count > 1 else { return 0 }
         var inserted = 0
         let existing = try context.fetch(FetchDescriptor<LocalDrug>())
+        var importedByKey: [String: LocalDrug] = [:]
+        var seenExistingByKey: [String: LocalDrug] = [:]
+        func drugKey(_ name: String, _ tradeName: String?) -> String {
+            name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines) + "|" +
+                (tradeName ?? "").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for drug in existing where drug.deletedAt == nil {
+            let key = drugKey(drug.name, drug.tradeName)
+            if seenExistingByKey[key] == nil { seenExistingByKey[key] = drug }
+        }
         for cells in rows.dropFirst() {
             func cell(_ index: Int) -> String? {
                 guard cells.indices.contains(index) else { return nil }
@@ -104,16 +114,20 @@ enum SpreadsheetDrugImporter {
                 return number
             }
             let half = hours(cell(4)), peak = hours(cell(5))
-            let match = existing.first { $0.deletedAt == nil && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame && ($0.tradeName ?? "") == (trade ?? "") }
+            let key = drugKey(name, trade)
+            let match = importedByKey[key] ?? seenExistingByKey[key]
             if let match {
                 if match.dosageForm == nil { match.dosageForm = form }
                 if match.specification == nil { match.specification = specification }
                 if match.halflifeHours == nil { match.halflifeHours = half }
                 if match.tmaxHours == nil { match.tmaxHours = peak }
                 match.updatedAt = .now
+                importedByKey[key] = match
             } else {
-                context.insert(LocalDrug(name: name, tradeName: trade, dosageForm: form, specification: specification,
-                                         halflifeHours: half, tmaxHours: peak))
+                let drug = LocalDrug(name: name, tradeName: trade, dosageForm: form, specification: specification,
+                                     halflifeHours: half, tmaxHours: peak)
+                context.insert(drug)
+                importedByKey[key] = drug
             }
             inserted += 1
         }

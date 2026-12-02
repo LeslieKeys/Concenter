@@ -283,8 +283,8 @@ struct ScheduleEditorView: View {
             if !permissionGranted { error = "提醒已保存，但系统通知权限未开启；可在系统设置中允许通知。" }
             if let preference = try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first, preference.remindersSyncEnabled {
                 let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-                do { _ = try await AppleRemindersService.sync(schedules) }
-                catch { self.error = "提醒已保存，但同步到 Apple 提醒事项失败：\(error.localizedDescription)" }
+                do { _ = try await AppleCalendarService.sync(schedules) }
+                catch { self.error = "提醒已保存，但同步到 Apple 日历失败：\(error.localizedDescription)" }
             }
             onSave()
             dismiss()
@@ -370,6 +370,9 @@ struct ScheduleActionsView: View {
                         Task {
                             do {
                                 try await ReminderService.refresh(context: modelContext)
+                                if try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first?.remindersSyncEnabled == true {
+                                    _ = try await AppleCalendarService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
+                                }
                                 onChange()
                             } catch { deletionError = error.localizedDescription }
                         }
@@ -400,7 +403,7 @@ struct ScheduleActionsView: View {
                         do {
                             try await ReminderService.refresh(context: modelContext)
                             if try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first?.remindersSyncEnabled == true {
-                                _ = try await AppleRemindersService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
+                                _ = try await AppleCalendarService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
                             }
                             dismiss()
                         } catch { deletionError = error.localizedDescription }
@@ -426,9 +429,8 @@ struct ConcentrationView: View {
     @Query private var intakeLogs: [LocalIntakeLog]
     @Query private var schedules: [LocalSchedule]
     @State private var selectedDrugID: Int?
+    @State private var windowHours = 24.0
     @State private var error: String?
-    @State private var deepSeekAnalysis: String?
-    @State private var isAnalyzing = false
 
     private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
     private var selectedDrug: Drug? { drugs.first { $0.id == selectedDrugID } ?? drugs.first }
@@ -451,7 +453,7 @@ struct ConcentrationView: View {
         }
         let result = ConcentrationModel.curve(doses: doses.map {
             ConcentrationModel.Dose(hour: $0.date.timeIntervalSince(now) / 3600, amount: $0.amount)
-        }, halfLife: halfLife, tmax: tmax)
+        }, halfLife: halfLife, tmax: tmax, windowHours: windowHours)
         guard !result.incompatibleUnits else {
             return ([], 0, "服药记录的剂量单位无法统一，请核对质量、体积或片数单位。")
         }
@@ -478,6 +480,9 @@ struct ConcentrationView: View {
                     Picker("药品", selection: Binding(get: { selectedDrug?.id }, set: { selectedDrugID = $0 })) {
                         ForEach(drugs) { drug in Text(drug.displayName).tag(Optional(drug.id)) }
                     }
+                    Stepper(value: $windowHours, in: 1...168, step: 1) {
+                        LabeledContent("显示范围（当前时间前后）", value: "各 \(Int(windowHours)) 小时")
+                    }
                     if let warning = result.warning { Text(warning).foregroundStyle(.orange) }
                      if !result.points.isEmpty {
                         Chart(result.points, id: \.hour) { point in
@@ -490,13 +495,8 @@ struct ConcentrationView: View {
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
                         LabeledContent("达峰时间", value: "\((selectedDrug?.tmaxHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
                         LabeledContent("半衰期", value: "\((selectedDrug?.halflifeHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
-                         Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；包含 24 小时前仍在体内的药量。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
-                             .font(.caption).foregroundStyle(.secondary)
-                         Button {
-                             Task { await analyzeCurve(result.points) }
-                         } label: { if isAnalyzing { ProgressView() } else { Label("DeepSeek 分析曲线", systemImage: "sparkles") } }
-                         .disabled(isAnalyzing)
-                         if let deepSeekAnalysis { Text(deepSeekAnalysis).font(.callout) }
+                          Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；显示范围外仍有可见贡献的记录也会纳入。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
+                              .font(.caption).foregroundStyle(.secondary)
                      } else {
                          ContentUnavailableView("暂无可绘制服药记录", systemImage: "chart.xyaxis.line", description: Text(result.warning ?? "选择有达峰时间、半衰期且已有服药打卡的药品。剂量需可解析，例如 1 片或 10 mg。"))
                      }
@@ -509,18 +509,6 @@ struct ConcentrationView: View {
         }
     }
 
-    private func analyzeCurve(_ points: [(hour: Double, level: Double)]) async {
-        guard let drug = selectedDrug else { return }
-        isAnalyzing = true; defer { isAnalyzing = false }
-        do {
-            let key = CredentialVault.load(account: "deepseek-api-key")
-            let summary = stride(from: 0, to: points.count, by: max(1, points.count / 24)).map { index in
-                String(format: "%.2f,%.3f", points[index].hour, points[index].level)
-            }.joined(separator: "; ")
-            deepSeekAnalysis = try await DeepSeekService.request(
-                prompt: "请用简体中文解释以下药物浓度相对估算曲线，指出趋势和限制，不提供剂量调整或治疗建议。药品：\(drug.displayName)，剂型：\(drug.dosageForm ?? "未知")，半衰期：\(drug.halflifeHours ?? 0)小时，达峰：\(drug.tmaxHours ?? 0)小时。采样点(小时,相对值)：\(summary)", apiKey: key)
-        } catch { deepSeekAnalysis = error.localizedDescription }
-    }
 }
 
 struct DrugLibraryView: View {
@@ -689,12 +677,21 @@ struct DrugDetailView: View {
                     isUploading = true
                     let destination = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DrugInstructions", isDirectory: true)
                     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-                    let localURL = destination.appendingPathComponent("\(drug.id)-\(url.lastPathComponent)")
-                    try Data(contentsOf: url).write(to: localURL, options: .atomic)
                     guard let localDrug = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == drug.id }) else { throw APIError.server("药品已不存在") }
+                    let localURL = destination.appendingPathComponent("\(drug.id)-\(UUID().uuidString)-\(url.lastPathComponent)")
+                    let data = try Data(contentsOf: url)
+                    try data.write(to: localURL, options: .atomic)
+                    let oldPDFPath = localDrug.instructionPDFURL
                     localDrug.instructionPDFURL = localURL.path
                     localDrug.updatedAt = .now
-                    try modelContext.save()
+                    do { try modelContext.save() }
+                    catch {
+                        modelContext.rollback()
+                        try? FileManager.default.removeItem(at: localURL)
+                        throw error
+                    }
+                    drug.instructionPDFURL = localURL.path
+                    if let oldPDFPath, oldPDFPath != localURL.path { try? FileManager.default.removeItem(atPath: oldPDFPath) }
                     onChange()
                 } catch { self.error = error.localizedDescription }
                 isUploading = false
@@ -1009,8 +1006,8 @@ struct SyncSettingsView: View {
                 Text("启用后，添加药品时会询问是否将药名发送至 DeepSeek 检查。需先配置 API Key。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Apple 提醒事项") {
-                Toggle("同步到 Apple 提醒事项", isOn: $remindersSyncEnabled)
+            Section("Apple 日历") {
+                Toggle("同步到 Apple 日历", isOn: $remindersSyncEnabled)
                     .onChange(of: remindersSyncEnabled) { _, enabled in
                         let item = preference ?? LocalPreferences()
                         item.remindersSyncEnabled = enabled; item.updatedAt = .now
@@ -1018,8 +1015,8 @@ struct SyncSettingsView: View {
                         do { try modelContext.save() }
                         catch { self.error = error.localizedDescription }
                     }
-                Button { Task { await syncAppleReminders() } } label: {
-                    if isSyncing { ProgressView() } else { Label("立即同步提醒事项", systemImage: "checklist") }
+                Button { Task { await syncAppleCalendar() } } label: {
+                    if isSyncing { ProgressView() } else { Label("立即同步日历", systemImage: "calendar.badge.clock") }
                 }.disabled(isSyncing || !remindersSyncEnabled)
             }
             Section("WebDAV 跨设备同步") {
@@ -1030,7 +1027,7 @@ struct SyncSettingsView: View {
                 TextField("用户名", text: $webDAVUsername)
                 SecureField("密码 / 应用专用密码", text: $webDAVPassword)
                 TextField("远程文件路径", text: $remotePath)
-                Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、设置及说明书 PDF。")
+                Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、部分设置及说明书 PDF；病例不会同步。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 WebDAV 设置") { saveWebDAV() }
                 Button { Task { await syncWebDAV() } } label: {
@@ -1116,11 +1113,11 @@ struct SyncSettingsView: View {
         } catch { syncStatus = error.localizedDescription }
     }
 
-    private func syncAppleReminders() async {
+    private func syncAppleCalendar() async {
         isSyncing = true; defer { isSyncing = false }
         do {
             let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-            syncStatus = try await AppleRemindersService.sync(schedules)
+            syncStatus = try await AppleCalendarService.sync(schedules)
             error = nil
         } catch { syncStatus = error.localizedDescription }
     }
