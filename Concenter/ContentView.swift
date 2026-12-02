@@ -283,8 +283,8 @@ struct ScheduleEditorView: View {
             if !permissionGranted { error = "提醒已保存，但系统通知权限未开启；可在系统设置中允许通知。" }
             if let preference = try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first, preference.remindersSyncEnabled {
                 let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-                do { _ = try await AppleRemindersService.sync(schedules) }
-                catch { self.error = "提醒已保存，但同步到 Apple 提醒事项失败：\(error.localizedDescription)" }
+                do { _ = try await AppleCalendarService.sync(schedules) }
+                catch { self.error = "提醒已保存，但同步到 Apple 日历失败：\(error.localizedDescription)" }
             }
             onSave()
             dismiss()
@@ -370,6 +370,9 @@ struct ScheduleActionsView: View {
                         Task {
                             do {
                                 try await ReminderService.refresh(context: modelContext)
+                                if try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first?.remindersSyncEnabled == true {
+                                    _ = try await AppleCalendarService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
+                                }
                                 onChange()
                             } catch { deletionError = error.localizedDescription }
                         }
@@ -400,7 +403,7 @@ struct ScheduleActionsView: View {
                         do {
                             try await ReminderService.refresh(context: modelContext)
                             if try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first?.remindersSyncEnabled == true {
-                                _ = try await AppleRemindersService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
+                                _ = try await AppleCalendarService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
                             }
                             dismiss()
                         } catch { deletionError = error.localizedDescription }
@@ -1003,8 +1006,8 @@ struct SyncSettingsView: View {
                 Text("启用后，添加药品时会询问是否将药名发送至 DeepSeek 检查。需先配置 API Key。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Apple 提醒事项") {
-                Toggle("同步到 Apple 提醒事项", isOn: $remindersSyncEnabled)
+            Section("Apple 日历") {
+                Toggle("同步到 Apple 日历", isOn: $remindersSyncEnabled)
                     .onChange(of: remindersSyncEnabled) { _, enabled in
                         let item = preference ?? LocalPreferences()
                         item.remindersSyncEnabled = enabled; item.updatedAt = .now
@@ -1012,8 +1015,8 @@ struct SyncSettingsView: View {
                         do { try modelContext.save() }
                         catch { self.error = error.localizedDescription }
                     }
-                Button { Task { await syncAppleReminders() } } label: {
-                    if isSyncing { ProgressView() } else { Label("立即同步提醒事项", systemImage: "checklist") }
+                Button { Task { await syncAppleCalendar() } } label: {
+                    if isSyncing { ProgressView() } else { Label("立即同步日历", systemImage: "calendar.badge.clock") }
                 }.disabled(isSyncing || !remindersSyncEnabled)
             }
             Section("WebDAV 跨设备同步") {
@@ -1110,11 +1113,11 @@ struct SyncSettingsView: View {
         } catch { syncStatus = error.localizedDescription }
     }
 
-    private func syncAppleReminders() async {
+    private func syncAppleCalendar() async {
         isSyncing = true; defer { isSyncing = false }
         do {
             let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-            syncStatus = try await AppleRemindersService.sync(schedules)
+            syncStatus = try await AppleCalendarService.sync(schedules)
             error = nil
         } catch { syncStatus = error.localizedDescription }
     }

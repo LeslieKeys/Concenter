@@ -309,67 +309,62 @@ enum WebDAVSyncService {
     }
 }
 
-enum AppleRemindersService {
+enum AppleCalendarService {
     static func scheduleID(in notes: String?) -> Int? {
         guard let line = notes?.components(separatedBy: .newlines).first,
-              line.hasPrefix("concenter-schedule:") else { return nil }
-        return Int(line.dropFirst("concenter-schedule:".count))
+              line.hasPrefix("concenter-calendar-schedule:") else { return nil }
+        return Int(line.dropFirst("concenter-calendar-schedule:".count))
     }
 
     static func sync(_ schedules: [LocalSchedule]) async throws -> String {
         let store = EKEventStore()
         let granted: Bool
-        if #available(iOS 17.0, macOS 14.0, visionOS 1.0, *) { granted = try await store.requestFullAccessToReminders() }
-        else { granted = try await store.requestAccess(to: .reminder) }
-        guard granted else { throw SyncError.message("没有获得 Apple 提醒事项访问权限") }
+        if #available(iOS 17.0, macOS 14.0, visionOS 1.0, *) { granted = try await store.requestFullAccessToEvents() }
+        else { granted = try await store.requestAccess(to: .event) }
+        guard granted else { throw SyncError.message("没有获得 Apple 日历访问权限") }
         let calendar: EKCalendar
-        if let existingCalendar = store.calendars(for: .reminder).first(where: { $0.title == "Concenter" }) {
+        if let existingCalendar = store.calendars(for: .event).first(where: { $0.title == "Concenter" }) {
             calendar = existingCalendar
         } else {
-            let value = EKCalendar(for: .reminder, eventStore: store); value.title = "Concenter"
-            value.source = store.defaultCalendarForNewReminders()?.source ?? store.sources.first(where: { $0.sourceType == .local })
-            guard value.source != nil else { throw SyncError.message("找不到可用于创建提醒事项的日历账户") }
+            let value = EKCalendar(for: .event, eventStore: store); value.title = "Concenter"
+            value.source = store.defaultCalendarForNewEvents?.source ?? store.sources.first(where: { $0.sourceType == .local })
+            guard value.source != nil else { throw SyncError.message("找不到可用于创建事件的日历账户") }
             try store.saveCalendar(value, commit: true)
             calendar = value
         }
-        let existing: [EKReminder] = await withCheckedContinuation { continuation in
-            store.fetchReminders(matching: store.predicateForReminders(in: [calendar])) { reminders in
-                continuation.resume(returning: reminders ?? [])
-            }
-        }
-        var byID: [String: EKReminder] = [:]
+        let start = Date.now.addingTimeInterval(-7 * 24 * 60 * 60)
+        let end = Date.now.addingTimeInterval(3 * 365 * 24 * 60 * 60)
+        let existing = store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: [calendar]))
+        var byID: [String: EKEvent] = [:]
         let activeIDs = Set(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.notificationEnabled }.map(\.id))
-        for reminder in existing {
-            guard let id = scheduleID(in: reminder.notes) else { continue }
-            guard activeIDs.contains(id) else { try store.remove(reminder, commit: true); continue }
+        for event in existing {
+            guard let id = scheduleID(in: event.notes) else { continue }
+            guard activeIDs.contains(id) else { try store.remove(event, span: .futureEvents, commit: true); continue }
             let key = String(id)
-            if byID[key] != nil { try store.remove(reminder, commit: true) }
-            else { byID[key] = reminder }
+            if byID[key] != nil { try store.remove(event, span: .futureEvents, commit: true) }
+            else { byID[key] = event }
         }
         for schedule in schedules {
             let key = String(schedule.id)
             guard schedule.deletedAt == nil, !schedule.isArchived, schedule.notificationEnabled else { continue }
             guard let next = schedule.nextOccurrence(after: .now) else {
-                if let old = byID[key] { try store.remove(old, commit: true) }
+                if let old = byID[key] { try store.remove(old, span: .futureEvents, commit: true) }
                 continue
             }
-            let reminder = byID[key] ?? EKReminder(eventStore: store)
-            reminder.calendar = calendar; reminder.title = "用药：\(schedule.drugName)"
-            reminder.notes = "concenter-schedule:\(key)\n剂量：\(schedule.dosage)\n规格：\(schedule.specification)"
-            configure(reminder, schedule: schedule, next: next)
-            try store.save(reminder, commit: true)
+            let event = byID[key] ?? EKEvent(eventStore: store)
+            event.calendar = calendar
+            event.title = "用药：\(schedule.drugName)（\(schedule.dosage)）"
+            event.notes = "concenter-calendar-schedule:\(key)\n规格：\(schedule.specification)"
+            configure(event, schedule: schedule, next: next)
+            try store.save(event, span: .futureEvents, commit: true)
         }
-        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.nextOccurrence(after: .now) != nil }.count) 条提醒"
+        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.notificationEnabled && $0.nextOccurrence(after: .now) != nil }.count) 个日历事件"
     }
 
-    static func configure(_ reminder: EKReminder, schedule: LocalSchedule, next: Date, calendar: Calendar = .current) {
-        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: next)
-        components.calendar = calendar
-        components.timeZone = calendar.timeZone
-        reminder.isCompleted = false
-        reminder.startDateComponents = components
-        reminder.dueDateComponents = components
-        reminder.alarms = [EKAlarm(relativeOffset: 0)]
+    static func configure(_ event: EKEvent, schedule: LocalSchedule, next: Date, calendar: Calendar = .current) {
+        event.startDate = next
+        event.endDate = next.addingTimeInterval(15 * 60)
+        event.alarms = [EKAlarm(relativeOffset: 0)]
         let weekdays = schedule.weekdaySet.isEmpty ? Set(1...7) : schedule.weekdaySet
         let days = weekdays.sorted().compactMap { day -> EKRecurrenceDayOfWeek? in
             guard let weekday = EKWeekday(rawValue: ReminderService.calendarWeekday(day)) else { return nil }
@@ -378,7 +373,7 @@ enum AppleRemindersService {
         let end = schedule.endDate.flatMap { LocalSchedule.localDate($0, calendar: calendar) }
             .flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }
             .map { EKRecurrenceEnd(end: $0.addingTimeInterval(-1)) }
-        reminder.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, daysOfTheWeek: days,
+        event.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, daysOfTheWeek: days,
             daysOfTheMonth: nil, monthsOfTheYear: nil, weeksOfTheYear: nil, daysOfTheYear: nil, setPositions: nil, end: end)]
     }
 }
