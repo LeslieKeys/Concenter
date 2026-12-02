@@ -166,7 +166,10 @@ struct CalendarView: View {
         isLoading = false
     }
 
-    private func loadLogs() async { }
+    private func loadLogs() async {
+        do { try modelContext.save() }
+        catch { self.error = error.localizedDescription }
+    }
 
     private func take(_ schedule: LocalSchedule) async {
         guard Calendar.current.isDateInToday(selectedDate), schedule.deletedAt == nil else { return }
@@ -636,10 +639,12 @@ struct DrugDetailView: View {
                         throw APIError.server("药品已不存在")
                     }
                     local.name = updated.name; local.tradeName = updated.tradeName; local.approvalNumber = updated.approvalNumber
-                local.companyCN = updated.companyCN; local.dosageForm = updated.dosageForm; local.specification = updated.specification
-                local.halflifeHours = updated.halflifeHours; local.tmaxHours = updated.tmaxHours; local.updatedAt = .now
+                    local.companyCN = updated.companyCN; local.dosageForm = updated.dosageForm; local.specification = updated.specification
+                    local.companyEN = updated.companyEN; local.mahCN = updated.mahCN; local.mahEN = updated.mahEN
+                    local.drugCode = updated.drugCode; local.drugCodeRemark = updated.drugCodeRemark
+                    local.halflifeHours = updated.halflifeHours; local.tmaxHours = updated.tmaxHours; local.updatedAt = .now
                     try modelContext.save(); onChange()
-                } catch { self.error = error.localizedDescription }
+                } catch { modelContext.rollback(); self.error = error.localizedDescription }
         } }
         .confirmationDialog("删除此药品？", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
             Button("删除药品", role: .destructive) {
@@ -715,9 +720,14 @@ struct DrugEditorView: View {
                 TextField("商品名", text: optional(\.tradeName))
                 TextField("批准文号", text: optional(\.approvalNumber))
                 TextField("生产厂商", text: optional(\.companyCN))
+                TextField("生产厂商（英文）", text: optional(\.companyEN))
+                TextField("持有人", text: optional(\.mahCN))
+                TextField("持有人（英文）", text: optional(\.mahEN))
                 TextField("剂型", text: optional(\.dosageForm))
                 Label(drug.dosageForm ?? "其他剂型", systemImage: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal)
                 TextField("规格", text: optional(\.specification))
+                TextField("溯源编码", text: optional(\.drugCode))
+                TextField("编码备注", text: optional(\.drugCodeRemark))
                 TextField("半衰期（小时）", value: $drug.halflifeHours, format: .number)
                 TextField("达峰时间（小时）", value: $drug.tmaxHours, format: .number)
                 if let error { Text(error).foregroundStyle(.red) }
@@ -822,7 +832,9 @@ struct CaseRecordsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalCaseRecord.date, order: .reverse) private var records: [LocalCaseRecord]
     @State private var showingAdd = false
+    @State private var showingImport = false
     @State private var error: String?
+    @State private var importStatus: String?
     var body: some View {
         List {
             if records.isEmpty { ContentUnavailableView("暂无病例", systemImage: "cross.case", description: Text("点右上角的加号，记录一次就诊。")) }
@@ -841,9 +853,28 @@ struct CaseRecordsView: View {
                 } }
             }
             if let error { Text(error).foregroundStyle(.red) }
+            if let importStatus { Text(importStatus).font(.caption).foregroundStyle(.secondary) }
         }.navigationTitle("就诊病例")
-            .toolbar { ToolbarItem(placement: .primaryAction) { Button { showingAdd = true } label: { Label("添加病例", systemImage: "plus") } } }
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button { showingImport = true } label: { Label("导入 CSV", systemImage: "square.and.arrow.down") }
+                    Button { showingAdd = true } label: { Label("添加病例", systemImage: "plus") }
+                }
+            }
             .sheet(isPresented: $showingAdd) { CaseEditorView { } }
+            .fileImporter(isPresented: $showingImport, allowedContentTypes: [.commaSeparatedText, .plainText], allowsMultipleSelection: false, onCompletion: importCases)
+    }
+
+    private func importCases(_ result: Result<[URL], Error>) {
+        do {
+            guard let url = try result.get().first else { throw APIError.server("未选择病例 CSV 文件") }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let data = try Data(contentsOf: url)
+            let count = try CaseCSVImporter.importCSV(data, into: modelContext)
+            importStatus = "已导入 \(count) 条病例"
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 }
 
@@ -1015,7 +1046,7 @@ struct SyncSettingsView: View {
                     #if os(iOS) || os(visionOS)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     #endif
-                Text("模型：DeepSeek-V4.1-Flash（deepseek-flash）。API Key 保存在系统钥匙串；病例和用药信息仅在你主动发起分析时发送到 DeepSeek。AI 输出用于参考，不能替代医生或药师判断。")
+                Text("模型：DeepSeek Flash（deepseek-flash）。API Key 保存在系统钥匙串；用药信息仅在你主动发起分析时发送到 DeepSeek。病例不会发送到 DeepSeek。AI 输出用于参考，不能替代医生或药师判断。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 DeepSeek API Key") { saveDeepSeekKey() }
                 Button { Task { await testDeepSeek() } } label: {
@@ -1100,11 +1131,11 @@ struct DataPrivacyView: View {
         List {
             Section("本机数据") {
                 Label("数据默认保存在本机", systemImage: "iphone.gen3")
-                Text("提醒、药品和打卡记录保存在此设备。应用不会在后台上传数据。")
+                Text("提醒、药品、打卡记录和病例保存在此设备。应用不会在后台上传数据。")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             Section("WebDAV 同步") {
-                Text("开启 WebDAV 后，药品、提醒、打卡、设置及说明书 PDF 会上传到你配置的服务器。建议使用 HTTPS 和专用应用密码。")
+                Text("开启 WebDAV 后，药品、提醒、打卡、部分设置及说明书 PDF 会上传到你配置的服务器；病例不会同步。建议使用 HTTPS 和专用应用密码。")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Label("WebDAV 密码保存在系统钥匙串", systemImage: "key.horizontal")
             }
@@ -1129,7 +1160,7 @@ struct AboutView: View {
                 .padding(.vertical, 8)
             }
             Section("版本") {
-                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")
+                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1")
                 LabeledContent("构建版本", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1")
             }
         }
