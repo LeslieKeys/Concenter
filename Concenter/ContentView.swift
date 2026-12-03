@@ -430,6 +430,7 @@ struct ConcentrationView: View {
     @Query private var schedules: [LocalSchedule]
     @State private var selectedDrugID: Int?
     @State private var windowHours = 24.0
+    @State private var selectedCurveHour: Double?
     @State private var error: String?
 
     private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
@@ -485,13 +486,38 @@ struct ConcentrationView: View {
                     }
                     if let warning = result.warning { Text(warning).foregroundStyle(.orange) }
                      if !result.points.isEmpty {
-                        Chart(result.points, id: \.hour) { point in
-                            AreaMark(x: .value("小时", point.hour), y: .value("相对浓度", point.level)).foregroundStyle(.teal.opacity(0.15))
-                            LineMark(x: .value("小时", point.hour), y: .value("相对浓度", point.level)).foregroundStyle(.teal).interpolationMethod(.linear)
-                        }
-                        .chartXAxisLabel("相对当前时间（小时）")
+                         Chart(result.points, id: \.hour) { point in
+                            let date = timeline.date.addingTimeInterval(point.hour * 3600)
+                            AreaMark(x: .value("时间", date), y: .value("相对浓度", point.level)).foregroundStyle(.teal.opacity(0.15))
+                            LineMark(x: .value("时间", date), y: .value("相对浓度", point.level)).foregroundStyle(.teal).interpolationMethod(.linear)
+                            if let selectedCurveHour, abs(point.hour - selectedCurveHour) < 0.001 {
+                                RuleMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedCurveHour * 3600)))
+                                    .foregroundStyle(.secondary)
+                                PointMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedCurveHour * 3600)), y: .value("相对浓度", point.level))
+                                    .foregroundStyle(.orange)
+                            }
+                         }
+                        .chartXScale(domain: timeline.date.addingTimeInterval(-windowHours * 3600)...timeline.date.addingTimeInterval(windowHours * 3600))
+                        .chartXAxisLabel("时间（随当前时间滚动）")
                         .chartYAxisLabel("相对浓度（叠加值）")
+                        .chartXSelection(value: Binding<Date?>(
+                            get: { selectedCurveHour.map { timeline.date.addingTimeInterval($0 * 3600) } },
+                            set: { date in
+                                guard let date else { selectedCurveHour = nil; return }
+                                let hour = date.timeIntervalSince(timeline.date) / 3600
+                                selectedCurveHour = (hour * 2).rounded() / 2
+                            }
+                        ))
                         .frame(height: 260)
+                        if let selectedCurveHour,
+                           let selectedPoint = result.points.first(where: { abs($0.hour - selectedCurveHour) < 0.001 }) {
+                            let selectedDate = timeline.date.addingTimeInterval(selectedCurveHour * 3600)
+                            LabeledContent("所选时间", value: selectedDate.formatted(date: .abbreviated, time: .shortened))
+                            LabeledContent("该点相对浓度", value: selectedPoint.level.formatted(.number.precision(.fractionLength(2))))
+                        } else {
+                            Text("点击曲线查看浓度；读数按 0.5 小时取点。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
                         LabeledContent("达峰时间", value: "\((selectedDrug?.tmaxHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
                         LabeledContent("半衰期", value: "\((selectedDrug?.halflifeHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
