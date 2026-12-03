@@ -316,12 +316,24 @@ enum AppleCalendarService {
         return Int(line.dropFirst("concenter-calendar-schedule:".count))
     }
 
-    static func sync(_ schedules: [LocalSchedule]) async throws -> String {
+    private static func authorizedStore() async throws -> EKEventStore {
         let store = EKEventStore()
         let granted: Bool
         if #available(iOS 17.0, macOS 14.0, visionOS 1.0, *) { granted = try await store.requestFullAccessToEvents() }
         else { granted = try await store.requestAccess(to: .event) }
         guard granted else { throw SyncError.message("没有获得 Apple 日历访问权限") }
+        return store
+    }
+
+    private static func eventSearchRange() -> (start: Date, end: Date) {
+        let now = Date.now
+        let years: Double = 100
+        let secondsPerYear = 365.25 * 24 * 60 * 60
+        return (now.addingTimeInterval(-years * secondsPerYear), now.addingTimeInterval(years * secondsPerYear))
+    }
+
+    static func sync(_ schedules: [LocalSchedule]) async throws -> String {
+        let store = try await authorizedStore()
         let calendar: EKCalendar
         if let existingCalendar = store.calendars(for: .event).first(where: { $0.title == "Concenter" }) {
             calendar = existingCalendar
@@ -332,11 +344,10 @@ enum AppleCalendarService {
             try store.saveCalendar(value, commit: true)
             calendar = value
         }
-        let start = Date.now.addingTimeInterval(-7 * 24 * 60 * 60)
-        let end = Date.now.addingTimeInterval(3 * 365 * 24 * 60 * 60)
-        let existing = store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: [calendar]))
+        let range = eventSearchRange()
+        let existing = store.events(matching: store.predicateForEvents(withStart: range.start, end: range.end, calendars: [calendar]))
         var byID: [String: EKEvent] = [:]
-        let activeIDs = Set(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.notificationEnabled }.map(\.id))
+        let activeIDs = Set(schedules.filter { $0.deletedAt == nil && !$0.isArchived }.map(\.id))
         for event in existing {
             guard let id = scheduleID(in: event.notes) else { continue }
             guard activeIDs.contains(id) else { try store.remove(event, span: .futureEvents, commit: true); continue }
@@ -346,7 +357,7 @@ enum AppleCalendarService {
         }
         for schedule in schedules {
             let key = String(schedule.id)
-            guard schedule.deletedAt == nil, !schedule.isArchived, schedule.notificationEnabled else { continue }
+            guard schedule.deletedAt == nil, !schedule.isArchived else { continue }
             guard let next = schedule.nextOccurrence(after: .now) else {
                 if let old = byID[key] { try store.remove(old, span: .futureEvents, commit: true) }
                 continue
@@ -358,7 +369,19 @@ enum AppleCalendarService {
             configure(event, schedule: schedule, next: next)
             try store.save(event, span: .futureEvents, commit: true)
         }
-        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.notificationEnabled && $0.nextOccurrence(after: .now) != nil }.count) 个日历事件"
+        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.nextOccurrence(after: .now) != nil }.count) 个日历事件"
+    }
+
+    static func removeManagedEvents() async throws -> String {
+        let store = try await authorizedStore()
+        guard let calendar = store.calendars(for: .event).first(where: { $0.title == "Concenter" }) else {
+            return "未找到 Concenter 日历，无需清理"
+        }
+        let range = eventSearchRange()
+        let events = store.events(matching: store.predicateForEvents(withStart: range.start, end: range.end, calendars: [calendar]))
+        let managed = events.filter { scheduleID(in: $0.notes) != nil }
+        for event in managed { try store.remove(event, span: .futureEvents, commit: true) }
+        return managed.isEmpty ? "未找到需要移除的日历事件" : "已移除 \(managed.count) 个日历事件"
     }
 
     static func configure(_ event: EKEvent, schedule: LocalSchedule, next: Date, calendar: Calendar = .current) {

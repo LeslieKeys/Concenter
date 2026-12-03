@@ -1035,11 +1035,7 @@ struct SyncSettingsView: View {
             Section("Apple 日历") {
                 Toggle("同步到 Apple 日历", isOn: $remindersSyncEnabled)
                     .onChange(of: remindersSyncEnabled) { _, enabled in
-                        let item = preference ?? LocalPreferences()
-                        item.remindersSyncEnabled = enabled; item.updatedAt = .now
-                        if preference == nil { modelContext.insert(item) }
-                        do { try modelContext.save() }
-                        catch { self.error = error.localizedDescription }
+                        Task { await updateAppleCalendarSync(enabled: enabled) }
                     }
                 Button { Task { await syncAppleCalendar() } } label: {
                     if isSyncing { ProgressView() } else { Label("立即同步日历", systemImage: "calendar.badge.clock") }
@@ -1137,6 +1133,28 @@ struct SyncSettingsView: View {
             item.lastSyncedAt = .now; try modelContext.save()
             syncStatus = "同步完成：\(date)（按最后修改时间合并）"; error = nil
         } catch { syncStatus = error.localizedDescription }
+    }
+
+    private func updateAppleCalendarSync(enabled: Bool) async {
+        let item = preference ?? LocalPreferences()
+        item.remindersSyncEnabled = enabled
+        item.updatedAt = .now
+        if preference == nil { modelContext.insert(item) }
+        do {
+            try modelContext.save()
+            if enabled {
+                await syncAppleCalendar()
+            } else {
+                syncStatus = try await AppleCalendarService.removeManagedEvents()
+                error = nil
+            }
+        } catch {
+            if enabled {
+                syncStatus = error.localizedDescription
+            } else {
+                self.error = "已关闭 Apple 日历同步，但移除旧事件失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func syncAppleCalendar() async {
