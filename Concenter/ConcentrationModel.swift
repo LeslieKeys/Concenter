@@ -73,6 +73,10 @@ enum ConcentrationModel {
         guard !relevant.isEmpty else { return Curve(points: [], count: 0, excluded: excluded, incompatibleUnits: false) }
         let sampleCount = Int(windowHours * 4)
         var hours = Set((0...sampleCount * 2).map { -windowHours + Double($0) / 4 })
+        let halfHourSampleCount = Int(windowHours * 2)
+        for index in 0...halfHourSampleCount * 2 {
+            hours.insert(-windowHours + Double(index) / 2)
+        }
         for dose in relevant {
             // Sample the rise and decay around every dose, including the exact peak.
             let scale = min(tmax, 1 / min(elimination, absorption))
