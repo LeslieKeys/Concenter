@@ -9,15 +9,18 @@ struct LocalStorageSnapshot: Sendable {
     let deletedScheduleCount: Int
     let takenLogCount: Int
     let cancelledLogCount: Int
+    let otherLogCount: Int
     let caseRecordCount: Int
     let instructionPDFCount: Int
+    let orphanOrOtherFileCount: Int
     let databaseBytes: Int64
     let pdfDirectoryBytes: Int64
+    let orphanOrOtherFileBytes: Int64
     let measuredAt: Date
 
-    var totalBytes: Int64 { databaseBytes + pdfDirectoryBytes }
+    var totalBytes: Int64 { databaseBytes + pdfDirectoryBytes + orphanOrOtherFileBytes }
     var activeRecordTotal: Int {
-        activeDrugCount + activeScheduleCount + archivedScheduleCount + takenLogCount + caseRecordCount
+        activeDrugCount + activeScheduleCount + archivedScheduleCount + takenLogCount + otherLogCount + caseRecordCount
     }
     var tombstoneRecordTotal: Int {
         deletedDrugCount + deletedScheduleCount + cancelledLogCount
@@ -25,6 +28,7 @@ struct LocalStorageSnapshot: Sendable {
     var formattedTotalSize: String { Self.formatBytes(totalBytes) }
     var formattedDatabaseSize: String { Self.formatBytes(databaseBytes) }
     var formattedPDFSize: String { Self.formatBytes(pdfDirectoryBytes) }
+    var formattedOrphanOrOtherFileSize: String { Self.formatBytes(orphanOrOtherFileBytes) }
 
     static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
@@ -32,26 +36,62 @@ struct LocalStorageSnapshot: Sendable {
 }
 
 enum LocalStorageService {
-    static func measure(context: ModelContext) throws -> LocalStorageSnapshot {
-        let drugs = try context.fetch(FetchDescriptor<LocalDrug>())
-        let schedules = try context.fetch(FetchDescriptor<LocalSchedule>())
-        let logs = try context.fetch(FetchDescriptor<LocalIntakeLog>())
-        let cases = try context.fetch(FetchDescriptor<LocalCaseRecord>())
+    static func measure(container: ModelContainer) async throws -> LocalStorageSnapshot {
+        try await Task.detached(priority: .userInitiated) {
+            let context = ModelContext(container)
+            return try measureSync(context: context)
+        }.value
+    }
 
-        let activeDrugCount = drugs.filter { $0.deletedAt == nil }.count
-        let deletedDrugCount = drugs.count - activeDrugCount
-        let activeScheduleCount = schedules.filter { $0.deletedAt == nil && !$0.isArchived }.count
-        let archivedScheduleCount = schedules.filter { $0.deletedAt == nil && $0.isArchived }.count
-        let deletedScheduleCount = schedules.filter { $0.deletedAt != nil }.count
-        let takenLogCount = logs.filter { $0.isTaken }.count
-        let cancelledLogCount = logs.filter { $0.status == LocalIntakeLog.statusCancelled }.count
+    nonisolated static func measureSync(context: ModelContext) throws -> LocalStorageSnapshot {
+        let takenStatus = LocalIntakeLog.statusTaken
+        let cancelledStatus = LocalIntakeLog.statusCancelled
+
+        let activeDrugCount = try context.fetchCount(FetchDescriptor<LocalDrug>(
+            predicate: #Predicate { $0.deletedAt == nil }
+        ))
+        let deletedDrugCount = try context.fetchCount(FetchDescriptor<LocalDrug>(
+            predicate: #Predicate { $0.deletedAt != nil }
+        ))
+        let activeScheduleCount = try context.fetchCount(FetchDescriptor<LocalSchedule>(
+            predicate: #Predicate { $0.deletedAt == nil && !$0.isArchived }
+        ))
+        let archivedScheduleCount = try context.fetchCount(FetchDescriptor<LocalSchedule>(
+            predicate: #Predicate { $0.deletedAt == nil && $0.isArchived }
+        ))
+        let deletedScheduleCount = try context.fetchCount(FetchDescriptor<LocalSchedule>(
+            predicate: #Predicate { $0.deletedAt != nil }
+        ))
+        let takenLogCount = try context.fetchCount(FetchDescriptor<LocalIntakeLog>(
+            predicate: #Predicate { $0.status == takenStatus }
+        ))
+        let cancelledLogCount = try context.fetchCount(FetchDescriptor<LocalIntakeLog>(
+            predicate: #Predicate { $0.status == cancelledStatus }
+        ))
+        let otherLogCount = try context.fetchCount(FetchDescriptor<LocalIntakeLog>(
+            predicate: #Predicate { $0.status != takenStatus && $0.status != cancelledStatus }
+        ))
+        let caseRecordCount = try context.fetchCount(FetchDescriptor<LocalCaseRecord>())
+
+        // Fetch only active drugs that actually reference an instruction PDF path.
+        var pdfDrugDescriptor = FetchDescriptor<LocalDrug>(
+            predicate: #Predicate { $0.deletedAt == nil && $0.instructionPDFURL != nil }
+        )
+        pdfDrugDescriptor.propertiesToFetch = [\.instructionPDFURL]
+        let drugsWithPDF = try context.fetch(pdfDrugDescriptor)
+        let referencedPDFPaths = Set(drugsWithPDF.compactMap { drug -> String? in
+            guard let path = drug.instructionPDFURL, !path.isEmpty else { return nil }
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard url.pathExtension.lowercased() == "pdf" else { return nil }
+            return url.path
+        })
 
         let storeURL = context.container.configurations.first?.url
             ?? URL.applicationSupportDirectory.appending(path: "ConcenterLocal.store")
         let databaseBytes = measureStoreBytes(at: storeURL)
         let pdfDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("DrugInstructions", isDirectory: true)
-        let pdfMetrics = measureDirectory(at: pdfDirectory)
+        let fileMetrics = measureInstructionFiles(at: pdfDirectory, referencedPDFPaths: referencedPDFPaths)
 
         return LocalStorageSnapshot(
             activeDrugCount: activeDrugCount,
@@ -61,15 +101,18 @@ enum LocalStorageService {
             deletedScheduleCount: deletedScheduleCount,
             takenLogCount: takenLogCount,
             cancelledLogCount: cancelledLogCount,
-            caseRecordCount: cases.count,
-            instructionPDFCount: pdfMetrics.fileCount,
+            otherLogCount: otherLogCount,
+            caseRecordCount: caseRecordCount,
+            instructionPDFCount: fileMetrics.referencedPDFCount,
+            orphanOrOtherFileCount: fileMetrics.otherFileCount,
             databaseBytes: databaseBytes,
-            pdfDirectoryBytes: pdfMetrics.totalBytes,
+            pdfDirectoryBytes: fileMetrics.referencedPDFBytes,
+            orphanOrOtherFileBytes: fileMetrics.otherFileBytes,
             measuredAt: .now
         )
     }
 
-    private static func measureStoreBytes(at storeURL: URL) -> Int64 {
+    nonisolated private static func measureStoreBytes(at storeURL: URL) -> Int64 {
         let fileManager = FileManager.default
         var total: Int64 = 0
         for suffix in ["", "-wal", "-shm"] {
@@ -82,24 +125,42 @@ enum LocalStorageService {
         return total
     }
 
-    private static func measureDirectory(at directory: URL) -> (fileCount: Int, totalBytes: Int64) {
+    nonisolated private static func measureInstructionFiles(
+        at directory: URL,
+        referencedPDFPaths: Set<String>
+    ) -> (referencedPDFCount: Int, referencedPDFBytes: Int64, otherFileCount: Int, otherFileBytes: Int64) {
         let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: directory.path),
-              let enumerator = fileManager.enumerator(
-                at: directory,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-              ) else {
-            return (0, 0)
-        }
-        var count = 0
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+        var referencedCount = 0
+        var referencedBytes: Int64 = 0
+        var seenPaths: Set<String> = []
+
+        for path in referencedPDFPaths {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard fileManager.fileExists(atPath: url.path),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   values.isRegularFile == true else { continue }
-            count += 1
-            total += Int64(values.fileSize ?? 0)
+            seenPaths.insert(url.path)
+            referencedCount += 1
+            referencedBytes += Int64(values.fileSize ?? 0)
         }
-        return (count, total)
+
+        var otherCount = 0
+        var otherBytes: Int64 = 0
+        if fileManager.fileExists(atPath: directory.path),
+           let enumerator = fileManager.enumerator(
+               at: directory,
+               includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+               options: [.skipsHiddenFiles]
+           ) {
+            for case let fileURL as URL in enumerator {
+                let standardized = fileURL.standardizedFileURL
+                guard !seenPaths.contains(standardized.path),
+                      let values = try? standardized.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true else { continue }
+                otherCount += 1
+                otherBytes += Int64(values.fileSize ?? 0)
+            }
+        }
+        return (referencedCount, referencedBytes, otherCount, otherBytes)
     }
 }

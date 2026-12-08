@@ -96,6 +96,20 @@ enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
+private struct MakeupCheckInRequest: Identifiable {
+    let id = UUID()
+    let schedule: LocalSchedule
+    let date: Date
+}
+
+private struct CancelCheckInRequest: Identifiable {
+    let id: UUID
+    let scheduleName: String
+    let date: Date
+    let actualTime: Date
+    let extraCountSameDay: Int
+}
+
 struct CalendarView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalSchedule.reminderTime) private var localSchedules: [LocalSchedule]
@@ -104,9 +118,9 @@ struct CalendarView: View {
     @State private var showingAdd = false
     @State private var isLoading = true
     @State private var error: String?
-    @State private var makeupTarget: LocalSchedule?
+    @State private var makeupRequest: MakeupCheckInRequest?
     @State private var makeupTime: Date = .now
-    @State private var cancelTarget: LocalSchedule?
+    @State private var cancelRequest: CancelCheckInRequest?
 
     private var todaysSchedules: [LocalSchedule] {
         let weekday = Calendar.current.component(.weekday, from: selectedDate)
@@ -131,8 +145,10 @@ struct CalendarView: View {
         }
     }
 
-    private func activeLog(for schedule: LocalSchedule) -> LocalIntakeLog? {
-        activeLogs(for: schedule.id, on: selectedDate).sorted { $0.date > $1.date }.first
+    private func activeLog(for schedule: LocalSchedule) -> (latest: LocalIntakeLog, count: Int)? {
+        let matches = activeLogs(for: schedule.id, on: selectedDate).sorted { $0.date > $1.date }
+        guard let latest = matches.first else { return nil }
+        return (latest, matches.count)
     }
 
     var body: some View {
@@ -147,25 +163,29 @@ struct CalendarView: View {
                 if isLoading { ProgressView().frame(maxWidth: .infinity) }
                 else if todaysSchedules.isEmpty { ContentUnavailableView("今天没有提醒", systemImage: "checkmark.circle") }
                 ForEach(todaysSchedules) { item in
-                    let log = activeLog(for: item)
+                    let active = activeLog(for: item)
                     HStack(spacing: 12) {
                         Image(systemName: DosageFormIcon.symbol(item.icon)).foregroundStyle(.teal).frame(width: 34, height: 34).background(.teal.opacity(0.1), in: Circle())
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.drugName).fontWeight(.semibold)
                             Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")").font(.caption).foregroundStyle(.secondary)
-                            if let log {
-                                Label("已服 · \(log.date.formatted(date: .omitted, time: .shortened))", systemImage: "checkmark.circle.fill")
+                            if let active {
+                                let extraSuffix = active.count > 1 ? "（共 \(active.count) 次）" : ""
+                                Label("已服 · \(active.latest.date.formatted(date: .omitted, time: .shortened))\(extraSuffix)", systemImage: "checkmark.circle.fill")
                                     .font(.caption)
                                     .foregroundStyle(.green)
                             }
                         }
                         Spacer()
-                        if log != nil {
-                            Button("取消打卡") { cancelTarget = item }
+                        if let active {
+                            Button("取消打卡") { beginCancel(schedule: item, active: active) }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         } else if isToday {
-                            Button("打卡") { Task { await take(item, at: .now) } }
+                            Button("打卡") {
+                                let targetDate = selectedDate
+                                Task { await take(item, on: targetDate, at: .now) }
+                            }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                         } else if isPastDay {
@@ -181,16 +201,16 @@ struct CalendarView: View {
                     }
                     .padding(.vertical, 4)
                     .swipeActions(edge: .trailing) {
-                        if log != nil {
-                            Button("取消打卡", role: .destructive) { cancelTarget = item }
+                        if let active {
+                            Button("取消打卡", role: .destructive) { beginCancel(schedule: item, active: active) }
                         } else if isToday || isPastDay {
                             Button("补打卡") { beginMakeup(for: item) }.tint(.teal)
                         }
                     }
                     .contextMenu {
-                        if log != nil {
+                        if let active {
                             Button("取消打卡", systemImage: "arrow.uturn.backward.circle", role: .destructive) {
-                                cancelTarget = item
+                                beginCancel(schedule: item, active: active)
                             }
                         } else if isToday || isPastDay {
                             Button("按指定时间补打卡", systemImage: "clock.badge.checkmark") {
@@ -210,30 +230,33 @@ struct CalendarView: View {
             }
         }
         .sheet(isPresented: $showingAdd) { ScheduleEditorView { Task { await load() } } }
-        .sheet(item: $makeupTarget) { schedule in
+        .sheet(item: $makeupRequest) { request in
             MakeupCheckInSheet(
-                schedule: schedule,
-                date: selectedDate,
+                schedule: request.schedule,
+                date: request.date,
                 time: $makeupTime,
-                allowedRange: makeupAllowedRange(for: selectedDate)
+                allowedRange: makeupAllowedRange(for: request.date)
             ) { chosenTime in
-                Task { await take(schedule, at: chosenTime) }
+                let schedule = request.schedule
+                let targetDate = request.date
+                Task { await take(schedule, on: targetDate, at: chosenTime) }
             }
         }
         .confirmationDialog(
             "取消这次打卡？",
-            isPresented: Binding(get: { cancelTarget != nil }, set: { if !$0 { cancelTarget = nil } }),
+            isPresented: Binding(get: { cancelRequest != nil }, set: { if !$0 { cancelRequest = nil } }),
             titleVisibility: .visible
         ) {
-            if let schedule = cancelTarget {
+            if let request = cancelRequest {
                 Button("取消打卡", role: .destructive) {
-                    cancelTarget = nil
-                    Task { await cancelCheckIn(schedule) }
+                    cancelRequest = nil
+                    Task { await cancelCheckIn(request) }
                 }
             }
         } message: {
-            if let schedule = cancelTarget {
-                Text("将取消“\(schedule.drugName)”在 \(selectedDate.formatted(date: .abbreviated, time: .omitted)) 的服药记录，并同步更新浓度曲线。")
+            if let request = cancelRequest {
+                let extraNote = request.extraCountSameDay > 0 ? "（当天另有 \(request.extraCountSameDay) 条记录会保留）" : ""
+                Text("将取消“\(request.scheduleName)”在 \(request.date.formatted(date: .abbreviated, time: .omitted)) \(request.actualTime.formatted(date: .omitted, time: .shortened)) 的本次服药记录\(extraNote)，并同步更新浓度曲线。")
             }
         }
         .refreshable { await load() }
@@ -256,8 +279,19 @@ struct CalendarView: View {
     }
 
     private func beginMakeup(for schedule: LocalSchedule) {
-        makeupTime = defaultMakeupTime(for: schedule, on: selectedDate)
-        makeupTarget = schedule
+        let capturedDate = selectedDate
+        makeupTime = defaultMakeupTime(for: schedule, on: capturedDate)
+        makeupRequest = MakeupCheckInRequest(schedule: schedule, date: capturedDate)
+    }
+
+    private func beginCancel(schedule: LocalSchedule, active: (latest: LocalIntakeLog, count: Int)) {
+        cancelRequest = CancelCheckInRequest(
+            id: active.latest.id,
+            scheduleName: schedule.drugName,
+            date: selectedDate,
+            actualTime: active.latest.date,
+            extraCountSameDay: max(0, active.count - 1)
+        )
     }
 
     private func defaultMakeupTime(for schedule: LocalSchedule, on date: Date) -> Date {
@@ -284,13 +318,13 @@ struct CalendarView: View {
         return start...end
     }
 
-    private func take(_ schedule: LocalSchedule, at timestamp: Date) async {
+    private func take(_ schedule: LocalSchedule, on targetDate: Date, at timestamp: Date) async {
         let calendar = Calendar.current
         guard schedule.deletedAt == nil,
-              calendar.startOfDay(for: selectedDate) <= calendar.startOfDay(for: .now) else { return }
-        guard activeLogs(for: schedule.id, on: selectedDate).isEmpty else { return }
+              calendar.startOfDay(for: targetDate) <= calendar.startOfDay(for: .now) else { return }
+        guard activeLogs(for: schedule.id, on: targetDate).isEmpty else { return }
         let components = calendar.dateComponents([.hour, .minute, .second], from: timestamp)
-        let dayStart = calendar.startOfDay(for: selectedDate)
+        let dayStart = calendar.startOfDay(for: targetDate)
         let normalizedTimestamp = calendar.date(
             bySettingHour: components.hour ?? 0,
             minute: components.minute ?? 0,
@@ -315,15 +349,13 @@ struct CalendarView: View {
         }
     }
 
-    private func cancelCheckIn(_ schedule: LocalSchedule) async {
-        let targets = activeLogs(for: schedule.id, on: selectedDate)
-        guard !targets.isEmpty else { return }
-        let now = Date.now
+    private func cancelCheckIn(_ request: CancelCheckInRequest) async {
+        let targetID = request.id
         do {
-            for log in targets {
-                log.status = LocalIntakeLog.statusCancelled
-                log.updatedAt = now
-            }
+            let descriptor = FetchDescriptor<LocalIntakeLog>(predicate: #Predicate { $0.id == targetID })
+            guard let target = try modelContext.fetch(descriptor).first, target.isTaken else { return }
+            target.status = LocalIntakeLog.statusCancelled
+            target.updatedAt = .now
             try modelContext.save()
             error = nil
             await loadLogs()
@@ -1312,8 +1344,10 @@ struct SyncSettingsView: View {
                         }
                         do {
                             let item = preference ?? LocalPreferences()
+                            let now = Date.now
                             item.notificationsEnabled = enabled
-                            item.updatedAt = .now
+                            item.notificationsUpdatedAt = now
+                            item.updatedAt = now
                             if preference == nil { modelContext.insert(item) }
                             try modelContext.save()
                             try await ReminderService.refresh(context: modelContext)
@@ -1363,7 +1397,7 @@ struct SyncSettingsView: View {
                     }
                 }
                 Text(hasSavedWebDAVConfig
-                     ? "开启后每天到达设定时间时自动同步；若当时应用未运行，将在后台刷新或下次打开应用时自动补同步。"
+                     ? "开启后将在每天设定时间后尽力自动同步：应用处于前台时会按计划触发；未运行时 iOS/visionOS 会请求系统后台刷新（执行时机由系统调度，不保证准点），macOS 及所有设备会在下次打开应用时自动补同步。"
                      : "请先填写并点击“保存 WebDAV 设置”，再开启每天自动同步。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button { Task { await syncWebDAV() } } label: {
@@ -1516,6 +1550,7 @@ struct SyncSettingsView: View {
 struct LocalDataStatsView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var snapshot: LocalStorageSnapshot?
+    @State private var isLoading = false
     @State private var error: String?
 
     var body: some View {
@@ -1528,12 +1563,18 @@ struct LocalDataStatsView: View {
                     }
                     LabeledContent("本机数据库", value: snapshot.formattedDatabaseSize)
                     LabeledContent("药品说明书 PDF", value: "\(snapshot.instructionPDFCount) 份 · \(snapshot.formattedPDFSize)")
+                    if snapshot.orphanOrOtherFileCount > 0 {
+                        LabeledContent("其他 / 未引用文件", value: "\(snapshot.orphanOrOtherFileCount) 个 · \(snapshot.formattedOrphanOrOtherFileSize)")
+                    }
                 }
                 Section("本机记录数量") {
                     LabeledContent("药品库", value: "\(snapshot.activeDrugCount) 种")
                     LabeledContent("活动提醒计划", value: "\(snapshot.activeScheduleCount) 条")
                     LabeledContent("已归档计划", value: "\(snapshot.archivedScheduleCount) 条")
                     LabeledContent("服药打卡记录", value: "\(snapshot.takenLogCount) 次")
+                    if snapshot.otherLogCount > 0 {
+                        LabeledContent("其他状态打卡", value: "\(snapshot.otherLogCount) 条")
+                    }
                     LabeledContent("就诊病例（仅本机）", value: "\(snapshot.caseRecordCount) 条")
                     LabeledContent("有效记录合计") {
                         Text("\(snapshot.activeRecordTotal) 条")
@@ -1572,16 +1613,21 @@ struct LocalDataStatsView: View {
         .navigationTitle("本地数据量")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { loadStats() } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                Button { Task { await loadStats() } } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                    .disabled(isLoading)
             }
         }
-        .refreshable { loadStats() }
-        .task { loadStats() }
+        .refreshable { await loadStats() }
+        .task { await loadStats() }
     }
 
-    private func loadStats() {
+    private func loadStats() async {
+        guard !isLoading else { return }
+        isLoading = true
+        defer { isLoading = false }
+        let container = modelContext.container
         do {
-            snapshot = try LocalStorageService.measure(context: modelContext)
+            snapshot = try await LocalStorageService.measure(container: container)
             error = nil
         } catch {
             self.error = error.localizedDescription
@@ -1603,7 +1649,7 @@ struct DataPrivacyView: View {
                 }
             }
             Section("WebDAV 同步") {
-                Text("配置 WebDAV 后，你可以手动同步，或开启“每天自动同步 WebDAV”在每天设定时间自动同步。药品、提醒、打卡、部分设置及说明书 PDF 会上传到你配置的服务器；病例不会同步。建议使用 HTTPS 和专用应用密码。")
+                Text("配置 WebDAV 后，你可以手动同步、只读拉取，或开启“每天自动同步 WebDAV”（按尽力而为策略在设定时间后触发，不保证后台准点执行）。药品、提醒、打卡、通知开关及说明书 PDF 会上传到你配置的服务器；病例不会同步。建议使用 HTTPS 和专用应用密码。")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Label("WebDAV 密码保存在系统钥匙串", systemImage: "key.horizontal")
             }
@@ -1628,8 +1674,8 @@ struct AboutView: View {
                 .padding(.vertical, 8)
             }
             Section("版本") {
-                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1")
-                LabeledContent("构建版本", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1")
+                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0")
+                LabeledContent("构建版本", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15")
             }
         }
         .nativeGroupedListStyle()

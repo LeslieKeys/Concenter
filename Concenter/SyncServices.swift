@@ -112,40 +112,100 @@ enum WebDAVSyncService {
         )
     }
 
+    private static let maxConflictRetries = 3
+
     static func synchronize(context: ModelContext, config: WebDAVConfig) async throws -> String {
         let (base, endpoint) = try validatedEndpoint(config: config)
 
-        let local = try await makePackage(context: context)
-        let remote: SyncPackage?
-        do {
-            let data = try await request(url: endpoint, method: "GET", username: config.username, password: config.password)
-            remote = try JSONDecoder.sync.decode(SyncPackage.self, from: data)
-        } catch let error as SyncError {
-            if case .notFound = error {
-                remote = nil
-            } else { throw error }
-        }
+        for attempt in 0..<maxConflictRetries {
+            let local = try await makePackage(context: context)
+            let remote: SyncPackage?
+            let remoteETag: String?
+            do {
+                let result = try await requestWithResponse(url: endpoint, method: "GET", username: config.username, password: config.password)
+                remote = try JSONDecoder.sync.decode(SyncPackage.self, from: result.data)
+                let rawETag = result.response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                remoteETag = (rawETag?.isEmpty == false) ? rawETag : nil
+            } catch let error as SyncError {
+                if case .notFound = error {
+                    remote = nil
+                    remoteETag = nil
+                } else { throw error }
+            }
 
-        let merged = try merge(local: local, remote: remote)
-        let encoded = try JSONEncoder.sync.encode(merged)
+            let merged = try merge(local: local, remote: remote)
+            let encoded = try JSONEncoder.sync.encode(merged)
+            var putHeaders: [String: String] = [:]
+            if remote == nil {
+                putHeaders["If-None-Match"] = "*"
+            } else if let remoteETag {
+                putHeaders["If-Match"] = remoteETag
+            }
+
+            do {
+                _ = try await putWithCollectionRetry(
+                    base: base,
+                    endpoint: endpoint,
+                    remotePath: config.remotePath,
+                    body: encoded,
+                    headers: putHeaders,
+                    username: config.username,
+                    password: config.password
+                )
+            } catch let error as SyncError {
+                if case .status(412, _, _) = error {
+                    if attempt < maxConflictRetries - 1 { continue }
+                    throw SyncError.message("WebDAV 远端文件正在被其他设备同时修改（HTTP 412 冲突），自动重试合并后仍未完成，请稍后再试。")
+                }
+                throw error
+            }
+
+            do { try await apply(merged, context: context) }
+            catch {
+                context.rollback()
+                throw error
+            }
+            return merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
+        }
+        throw SyncError.message("WebDAV 同步冲突重试次数已达上限，请稍后再试。")
+    }
+
+    private static func putWithCollectionRetry(
+        base: URL,
+        endpoint: URL,
+        remotePath: String,
+        body: Data,
+        headers: [String: String],
+        username: String,
+        password: String
+    ) async throws {
         do {
-            _ = try await request(url: endpoint, method: "PUT", body: encoded, username: config.username, password: config.password)
+            _ = try await requestWithResponse(
+                url: endpoint,
+                method: "PUT",
+                body: body,
+                headers: headers,
+                username: username,
+                password: password
+            )
         } catch let error as SyncError {
             guard case .status(409, _, _) = error else { throw error }
             do {
-                try await makeCollectionIfNeeded(base: base, remotePath: config.remotePath, username: config.username, password: config.password)
-                _ = try await request(url: endpoint, method: "PUT", body: encoded, username: config.username, password: config.password)
+                try await makeCollectionIfNeeded(base: base, remotePath: remotePath, username: username, password: password)
+                _ = try await requestWithResponse(
+                    url: endpoint,
+                    method: "PUT",
+                    body: body,
+                    headers: headers,
+                    username: username,
+                    password: password
+                )
             } catch let retryError as SyncError {
+                if case .status(412, _, _) = retryError { throw retryError }
                 if case .message(let message) = retryError, message.contains("403") { throw retryError }
                 throw SyncError.message("WebDAV 写入返回 409，尝试创建远程父目录后仍失败。请检查远程路径是否正确、父目录是否可创建，以及服务商是否要求使用专用 WebDAV 根地址。原始错误：\(retryError.localizedDescription)")
             }
         }
-        do { try await apply(merged, context: context) }
-        catch {
-            context.rollback()
-            throw error
-        }
-        return merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
     }
 
     private static func validatedEndpoint(config: WebDAVConfig) throws -> (base: URL, endpoint: URL) {
@@ -181,7 +241,7 @@ enum WebDAVSyncService {
                 dosage: $0.dosage, reminderTime: $0.reminderTime, weekdays: $0.weekdays, icon: $0.icon,
                  isArchived: $0.isArchived, notificationEnabled: $0.notificationEnabled, startDate: $0.startDate, endDate: $0.endDate, updatedAt: $0.updatedAt, deletedAt: $0.deletedAt) },
             logs: logs.map { SyncLog(id: $0.id, scheduleID: $0.scheduleID, actualTime: $0.actualTime, status: $0.status, updatedAt: $0.updatedAt, drugID: $0.drugID, dosage: $0.dosage, snapshotInferred: $0.snapshotInferred) },
-            preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.updatedAt), pdfs: files)
+            preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.effectiveNotificationsUpdatedAt), pdfs: files)
     }
 
     static func merge(local: SyncPackage, remote: SyncPackage?) throws -> SyncPackage {
@@ -315,12 +375,12 @@ enum WebDAVSyncService {
             if let schedule = mergedSchedules.first(where: { $0.id == log.scheduleID }) { log.capture(schedule, inferred: true) }
         }
         let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first
-        if let preferences, preferences.updatedAt < package.preferences.updatedAt {
+        if let preferences, preferences.effectiveNotificationsUpdatedAt < package.preferences.updatedAt {
             preferences.notificationsEnabled = package.preferences.notificationsEnabled
             preferences.remindersSyncEnabled = package.preferences.remindersSyncEnabled
-            preferences.updatedAt = package.preferences.updatedAt
+            preferences.notificationsUpdatedAt = package.preferences.updatedAt
         } else if preferences == nil {
-            context.insert(LocalPreferences(notificationsEnabled: package.preferences.notificationsEnabled, remindersSyncEnabled: package.preferences.remindersSyncEnabled, updatedAt: package.preferences.updatedAt))
+            context.insert(LocalPreferences(notificationsEnabled: package.preferences.notificationsEnabled, remindersSyncEnabled: package.preferences.remindersSyncEnabled, notificationsUpdatedAt: package.preferences.updatedAt, updatedAt: package.preferences.updatedAt))
         }
         do { try context.save() }
         catch {
@@ -438,11 +498,12 @@ enum WebDAVSyncService {
         if let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first {
             preferences.notificationsEnabled = package.preferences.notificationsEnabled
             preferences.remindersSyncEnabled = package.preferences.remindersSyncEnabled
-            preferences.updatedAt = package.preferences.updatedAt
+            preferences.notificationsUpdatedAt = package.preferences.updatedAt
         } else {
             context.insert(LocalPreferences(
                 notificationsEnabled: package.preferences.notificationsEnabled,
                 remindersSyncEnabled: package.preferences.remindersSyncEnabled,
+                notificationsUpdatedAt: package.preferences.updatedAt,
                 updatedAt: package.preferences.updatedAt
             ))
         }
@@ -484,11 +545,18 @@ enum WebDAVSyncService {
         }
     }
 
-    private static func request(url: URL, method: String, body: Data? = nil, username: String, password: String, accepted: Set<Int> = [200, 201, 204]) async throws -> Data {
+    private static func request(url: URL, method: String, body: Data? = nil, headers: [String: String] = [:], username: String, password: String, accepted: Set<Int> = [200, 201, 204]) async throws -> Data {
+        try await requestWithResponse(url: url, method: method, body: body, headers: headers, username: username, password: password, accepted: accepted).data
+    }
+
+    private static func requestWithResponse(url: URL, method: String, body: Data? = nil, headers: [String: String] = [:], username: String, password: String, accepted: Set<Int> = [200, 201, 204]) async throws -> (data: Data, response: HTTPURLResponse) {
         var request = URLRequest(url: url); request.httpMethod = method; request.httpBody = body
         request.timeoutInterval = 40
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         if !username.isEmpty {
             let credentials = Data("\(username):\(password)".utf8).base64EncodedString()
             request.setValue("Basic \(credentials)", forHTTPHeaderField: "Authorization")
@@ -507,7 +575,7 @@ enum WebDAVSyncService {
             }
             throw SyncError.status(response.statusCode, method: method, url: url.absoluteString)
         }
-        return data
+        return (data, response)
     }
 }
 
