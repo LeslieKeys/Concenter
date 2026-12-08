@@ -61,6 +61,10 @@ import SwiftData
         self.updatedAt = updatedAt
     }
     var weekdaySet: Set<Int> { Set(weekdays.split(separator: ",").compactMap { Int($0) }) }
+    var isSingleDay: Bool {
+        guard let startDate, let endDate, !startDate.isEmpty else { return false }
+        return startDate == endDate
+    }
 
     func nextOccurrence(after date: Date, calendar: Calendar = .current) -> Date? {
         guard deletedAt == nil, !isArchived else { return nil }

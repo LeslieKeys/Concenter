@@ -31,36 +31,87 @@ enum DrugInteractionService {
 }
 
 @MainActor @Observable final class DrugInteractionCoordinator {
+    private struct PendingCheck {
+        let drugName: String
+        let dedupeKey: String
+        let excludingScheduleID: Int?
+    }
+
     var assessment: InteractionAssessment?
     var error: String?
     var isChecking = false
-    private var checkedKeys: Set<String> = []
+
+    private var completedKeys: Set<String> = []
+    private var queuedKeys: Set<String> = []
+    private var pendingChecks: [PendingCheck] = []
+    private var queuedAssessments: [InteractionAssessment] = []
+    private var drainTask: Task<Void, Never>?
 
     func autoCheck(_ drug: LocalDrug, context: ModelContext) async {
-        await autoCheck(drugName: drug.displayName, dedupeKey: "drug-\(drug.id)", excludingScheduleID: nil, context: context)
+        enqueue(drugName: drug.displayName, dedupeKey: "drug-\(drug.id)", excludingScheduleID: nil, context: context)
     }
 
     func autoCheck(schedule: LocalSchedule, context: ModelContext) async {
-        await autoCheck(drugName: schedule.drugName, dedupeKey: "schedule-\(schedule.id)", excludingScheduleID: schedule.id, context: context)
+        enqueue(drugName: schedule.drugName, dedupeKey: "schedule-\(schedule.id)", excludingScheduleID: schedule.id, context: context)
     }
 
-    private func autoCheck(drugName: String, dedupeKey: String, excludingScheduleID: Int?, context: ModelContext) async {
-        guard !checkedKeys.contains(dedupeKey), !isChecking else { return }
+    func dismissCurrentAlert() {
+        error = nil
+        if !queuedAssessments.isEmpty {
+            assessment = queuedAssessments.removeFirst()
+        } else {
+            assessment = nil
+        }
+    }
+
+    private func enqueue(drugName: String, dedupeKey: String, excludingScheduleID: Int?, context: ModelContext) {
+        guard !completedKeys.contains(dedupeKey), !queuedKeys.contains(dedupeKey) else { return }
         guard InteractionPreference.enabled(context: context) else { return }
         let key = CredentialVault.load(account: "deepseek-api-key").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
-        checkedKeys.insert(dedupeKey)
-        isChecking = true
-        defer { isChecking = false }
-        do {
-            assessment = try await DrugInteractionService.assess(
-                newDrugName: drugName,
-                excludingScheduleID: excludingScheduleID,
-                context: context,
-                apiKey: key
-            )
-        } catch {
-            self.error = error.localizedDescription
+
+        queuedKeys.insert(dedupeKey)
+        pendingChecks.append(PendingCheck(drugName: drugName, dedupeKey: dedupeKey, excludingScheduleID: excludingScheduleID))
+        startDrainingIfNeeded(context: context)
+    }
+
+    private func startDrainingIfNeeded(context: ModelContext) {
+        guard drainTask == nil else { return }
+        drainTask = Task { [weak self] in
+            defer {
+                self?.isChecking = false
+                self?.drainTask = nil
+            }
+            while let self, !self.pendingChecks.isEmpty {
+                let next = self.pendingChecks.removeFirst()
+                self.isChecking = true
+                let key = CredentialVault.load(account: "deepseek-api-key").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, InteractionPreference.enabled(context: context) else {
+                    self.queuedKeys.remove(next.dedupeKey)
+                    continue
+                }
+                do {
+                    let result = try await DrugInteractionService.assess(
+                        newDrugName: next.drugName,
+                        excludingScheduleID: next.excludingScheduleID,
+                        context: context,
+                        apiKey: key
+                    )
+                    self.queuedKeys.remove(next.dedupeKey)
+                    self.completedKeys.insert(next.dedupeKey)
+                    if let result {
+                        if self.assessment == nil {
+                            self.assessment = result
+                        } else {
+                            self.queuedAssessments.append(result)
+                        }
+                    }
+                } catch {
+                    // Do not record in completedKeys on failure so future attempts can retry.
+                    self.queuedKeys.remove(next.dedupeKey)
+                    self.error = error.localizedDescription
+                }
+            }
         }
     }
 }

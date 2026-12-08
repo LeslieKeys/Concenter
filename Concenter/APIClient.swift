@@ -209,7 +209,7 @@ private enum ZIPArchive {
             let output: Data
             switch method {
             case 0: output = compressed
-            case 8: output = try inflate(compressed)
+            case 8: output = try inflate(compressed, expectedSize: uncompressedSize)
             default: continue
             }
             guard output.count == uncompressedSize else { throw APIError.server("XLSX 解压后的文件大小不匹配") }
@@ -223,20 +223,59 @@ private enum ZIPArchive {
         }
     }
 
-    private static func inflate(_ input: Data) throws -> Data {
-        var capacity = max(input.count * 4, 4096)
-        while capacity <= 64 * 1024 * 1024 {
-            var output = Data(count: capacity)
-            let written = output.withUnsafeMutableBytes { destination in
-                input.withUnsafeBytes { source in
-                    compression_decode_buffer(destination.bindMemory(to: UInt8.self).baseAddress!, capacity,
-                        source.bindMemory(to: UInt8.self).baseAddress!, input.count, nil, COMPRESSION_ZLIB)
+    private static func inflate(_ input: Data, expectedSize: Int) throws -> Data {
+        if expectedSize == 0 { return Data() }
+        guard expectedSize > 0, expectedSize <= maximumEntrySize else {
+            throw APIError.server("XLSX 解压内容超过大小限制")
+        }
+        // Apple's COMPRESSION_ZLIB decodes raw DEFLATE (RFC 1951), which ZIP method 8 uses.
+        // Stream decoding ensures high compression ratios never silently truncate and verifies stream end.
+        return try inflateStream(input, expectedSize: expectedSize)
+    }
+
+    private static func inflateStream(_ input: Data, expectedSize: Int) throws -> Data {
+        var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>.allocate(capacity: 1), dst_size: 0, src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
+        let dummy = stream.dst_ptr
+        defer { dummy.deallocate() }
+        let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+        guard initStatus == COMPRESSION_STATUS_OK else {
+            throw APIError.server("XLSX 解压初始化失败")
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        var output = Data()
+        output.reserveCapacity(min(expectedSize, 4 * 1024 * 1024))
+        let chunkSize = 64 * 1024
+        var chunk = [UInt8](repeating: 0, count: chunkSize)
+
+        return try input.withUnsafeBytes { rawInput in
+            guard let baseAddress = rawInput.bindMemory(to: UInt8.self).baseAddress else {
+                throw APIError.server("XLSX 压缩数据无效")
+            }
+            stream.src_ptr = baseAddress
+            stream.src_size = input.count
+            while true {
+                let status: compression_status = chunk.withUnsafeMutableBufferPointer { buffer in
+                    stream.dst_ptr = buffer.baseAddress!
+                    stream.dst_size = chunkSize
+                    let result = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    let produced = chunkSize - stream.dst_size
+                    if produced > 0 {
+                        output.append(buffer.baseAddress!, count: produced)
+                    }
+                    return result
+                }
+                if output.count > maximumEntrySize {
+                    throw APIError.server("XLSX 解压内容超过大小限制")
+                }
+                if status == COMPRESSION_STATUS_END {
+                    return output
+                }
+                if status != COMPRESSION_STATUS_OK {
+                    throw APIError.server("XLSX 解压失败或压缩流已损坏")
                 }
             }
-            if written > 0 { output.removeSubrange(written..<output.count); return output }
-            capacity *= 2
         }
-        throw APIError.server("XLSX 解压失败或内容过大")
     }
     private static func u16(_ bytes: [UInt8], _ offset: Int) -> UInt16 { UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8 }
     private static func u32(_ bytes: [UInt8], _ offset: Int) -> UInt32 { UInt32(u16(bytes, offset)) | UInt32(u16(bytes, offset + 2)) << 16 }

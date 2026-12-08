@@ -10,7 +10,7 @@
 
 [使用说明](使用说明.md)｜[快速上手教程](教程.md)｜[源码仓库](https://mc.llkeys.top:9832/LeslieKeys/Concenter)
 
-<img src="https://img.shields.io/badge/version-1.1.0%20(build%2016)-blue?style=flat-square" height="20" alt="Version">
+<img src="https://img.shields.io/badge/version-1.1.0%20(build%2017)-blue?style=flat-square" height="20" alt="Version">
 <img src="https://img.shields.io/badge/platform-iOS%20%7C%20iPadOS%20%7C%20macOS%20%7C%20visionOS-black?style=flat-square&logo=apple&logoColor=white" height="20" alt="Platforms">
 <img src="https://img.shields.io/badge/SwiftUI%20%2B%20SwiftData-F05138?style=flat-square&logo=swift&logoColor=white" height="20" alt="SwiftUI + SwiftData">
 <img src="https://img.shields.io/badge/storage-Local%20First-008080?style=flat-square" height="20" alt="Local First">
@@ -34,6 +34,7 @@
 
 ### 日历、打卡与本机通知
 * **纯粹的本机通知推送**：按星期、起止日期与提醒时间创建服药计划，仅通过系统本地通知准时推送，不打扰或写入系统日历与提醒事项。
+* **每日自定义临时用药（仅当日）**：在日历任意日期点击“当日用药”，可从药品库选择或手动填写仅当日生效的临时药物，支持保存并立即打卡或设置当日通知，不污染常用药列表，同样支持浓度曲线、相互作用检查与 WebDAV 同步。
 * **打卡、补打卡与取消打卡**：当天支持一键打卡或按指定时间补记；历史日期可随时补打卡并选择实际服药时间；已打卡记录支持二次确认后取消（保留轻量同步标记，自动更新浓度曲线并同步取消状态到其他设备）。
 * **常用药计划管理**：在“常用药”中统一查看活动与已归档计划，支持归档、取消归档与删除，已有打卡记录自动保留当时的药品与剂量快照。
 

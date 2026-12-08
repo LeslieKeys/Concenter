@@ -54,7 +54,27 @@ enum ReminderService {
             }
         }
         let otherCount = pending.filter { !$0.identifier.hasPrefix("schedule-") }.count
-        for item in requests.sorted(by: { $0.date < $1.date }).prefix(max(0, 64 - otherCount)) {
+        let availableSlots = max(0, 64 - otherCount)
+        let sortedRequests = requests.sorted(by: { $0.date < $1.date })
+        let didTruncate = sortedRequests.count > availableSlots && availableSlots > 1
+        let scheduleLimit = didTruncate ? availableSlots - 1 : availableSlots
+        var scheduledItems = Array(sortedRequests.prefix(scheduleLimit))
+        if didTruncate, let lastScheduledDate = scheduledItems.last?.date {
+            let refillDate = lastScheduledDate.addingTimeInterval(60)
+            let refillContent = UNMutableNotificationContent()
+            refillContent.title = "用药提醒需要续期"
+            refillContent.body = "系统通知队列即将用完，请打开 Concenter 以自动安排后续有限期用药提醒。"
+            refillContent.sound = .default
+            let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: refillDate)
+            let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+            let refillRequest = UNNotificationRequest(
+                identifier: "schedule-refill-g\(generation)",
+                content: refillContent,
+                trigger: trigger
+            )
+            scheduledItems.append((refillDate, refillRequest))
+        }
+        for item in scheduledItems {
             guard generation == refreshGeneration else { return }
             try await center.add(item.request)
             if generation != refreshGeneration {

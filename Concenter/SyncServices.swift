@@ -120,19 +120,28 @@ enum WebDAVSyncService {
         for attempt in 0..<maxConflictRetries {
             let local = try await makePackage(context: context)
             let remote: SyncPackage?
-            let remoteETag: String?
+            let strongETag: String?
+            let hadWeakETag: Bool
             let remoteLastModified: String?
             do {
                 let result = try await requestWithResponse(url: endpoint, method: "GET", username: config.username, password: config.password)
                 remote = try JSONDecoder.sync.decode(SyncPackage.self, from: result.data)
                 let rawETag = result.response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
-                remoteETag = (rawETag?.isEmpty == false) ? rawETag : nil
+                if let rawETag, !rawETag.isEmpty {
+                    let isWeak = rawETag.hasPrefix("W/") || rawETag.hasPrefix("w/")
+                    hadWeakETag = isWeak
+                    strongETag = isWeak ? nil : rawETag
+                } else {
+                    hadWeakETag = false
+                    strongETag = nil
+                }
                 let rawLastModified = result.response.value(forHTTPHeaderField: "Last-Modified")?.trimmingCharacters(in: .whitespacesAndNewlines)
                 remoteLastModified = (rawLastModified?.isEmpty == false) ? rawLastModified : nil
             } catch let error as SyncError {
                 if case .notFound = error {
                     remote = nil
-                    remoteETag = nil
+                    strongETag = nil
+                    hadWeakETag = false
                     remoteLastModified = nil
                 } else { throw error }
             }
@@ -142,8 +151,8 @@ enum WebDAVSyncService {
             var putHeaders: [String: String] = [:]
             if remote == nil {
                 putHeaders["If-None-Match"] = "*"
-            } else if let remoteETag {
-                putHeaders["If-Match"] = remoteETag
+            } else if let strongETag {
+                putHeaders["If-Match"] = strongETag
             } else if let remoteLastModified {
                 putHeaders["If-Unmodified-Since"] = remoteLastModified
             }
@@ -172,8 +181,13 @@ enum WebDAVSyncService {
                 throw error
             }
             let timestamp = merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
-            if remote != nil && remoteETag == nil && remoteLastModified == nil {
-                return "\(timestamp)（服务器未返回 ETag/Last-Modified，未启用并发校验）"
+            if remote != nil && strongETag == nil {
+                if remoteLastModified != nil {
+                    let reason = hadWeakETag ? "服务器仅返回弱 ETag" : "服务器未返回 ETag"
+                    return "\(timestamp)（\(reason)，已降级为秒级 Last-Modified 校验）"
+                }
+                let reason = hadWeakETag ? "服务器仅返回弱 ETag 且无 Last-Modified" : "服务器未返回 ETag/Last-Modified"
+                return "\(timestamp)（\(reason)，未启用并发校验）"
             }
             return timestamp
         }
@@ -640,11 +654,32 @@ enum CredentialLoadResult: Equatable {
 
 enum CredentialVault {
     static func save(_ password: String, account: String) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.leslie.concenter.webdav", kSecAttrAccount as String: account]
-        SecItemDelete(query as CFDictionary)
-        guard !password.isEmpty else { return }
-        var item = query; item[kSecValueData as String] = Data(password.utf8)
-        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw SyncError.message("无法安全保存 WebDAV 密码") }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.leslie.concenter.webdav",
+            kSecAttrAccount as String: account
+        ]
+        if password.isEmpty {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw SyncError.message("无法清除钥匙串中的密码（错误码：\(status)）")
+            }
+            return
+        }
+        let data = Data(password.utf8)
+        let updateAttributes: [String: Any] = [kSecValueData as String: data]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+        if updateStatus == errSecSuccess { return }
+        if updateStatus == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = data
+            let addStatus = SecItemAdd(item as CFDictionary, nil)
+            guard addStatus == errSecSuccess else {
+                throw SyncError.message("无法安全保存 WebDAV 密码（错误码：\(addStatus)）")
+            }
+            return
+        }
+        throw SyncError.message("无法安全更新 WebDAV 密码，原密码已保留（错误码：\(updateStatus)）")
     }
 
     static func loadResult(account: String) -> CredentialLoadResult {
@@ -872,6 +907,7 @@ enum WebDAVAutoSyncSchedule {
         guard let activeContainer = container ?? self.container else { return }
         if self.container == nil { self.container = activeContainer }
         let context = activeContainer.mainContext
+        try? await ReminderService.refresh(context: context)
         await syncIfNeeded(context: context, ignoreBackoff: true)
         configureSchedule(context: context)
     }
@@ -956,6 +992,7 @@ enum WebDAVAutoSyncSchedule {
                 group.addTask { @MainActor [weak self] in
                     for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged) {
                         guard let self, let container = self.container else { return }
+                        try? await ReminderService.refresh(context: container.mainContext)
                         await self.syncIfNeeded(context: container.mainContext)
                         self.configureSchedule(context: container.mainContext)
                     }
@@ -964,6 +1001,7 @@ enum WebDAVAutoSyncSchedule {
                 group.addTask { @MainActor [weak self] in
                     for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification) {
                         guard let self, let container = self.container else { return }
+                        try? await ReminderService.refresh(context: container.mainContext)
                         await self.syncIfNeeded(context: container.mainContext)
                         self.configureSchedule(context: container.mainContext)
                     }

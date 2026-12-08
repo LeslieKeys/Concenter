@@ -27,8 +27,8 @@ struct ContentView: View {
         .alert("通知更新失败", isPresented: Binding(get: { reminderError != nil }, set: { if !$0 { reminderError = nil } })) {
             Button("好", role: .cancel) { reminderError = nil }
         } message: { Text(reminderError ?? "") }
-        .alert("药物相互作用提示", isPresented: Binding(get: { interactionCoordinator.assessment != nil || interactionCoordinator.error != nil }, set: { if !$0 { interactionCoordinator.assessment = nil; interactionCoordinator.error = nil } })) {
-            Button("我已了解", role: .cancel) { interactionCoordinator.assessment = nil; interactionCoordinator.error = nil }
+        .alert("药物相互作用提示", isPresented: Binding(get: { interactionCoordinator.assessment != nil || interactionCoordinator.error != nil }, set: { if !$0 { interactionCoordinator.dismissCurrentAlert() } })) {
+            Button("我已了解", role: .cancel) { interactionCoordinator.dismissCurrentAlert() }
         } message: {
             if let assessment = interactionCoordinator.assessment { Text(assessment.response) }
             else { Text(interactionCoordinator.error ?? "") }
@@ -96,6 +96,11 @@ enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
+private struct SingleDayMedicationRequest: Identifiable {
+    let id = UUID()
+    let date: Date
+}
+
 private struct MakeupCheckInRequest: Identifiable {
     let id = UUID()
     let schedule: LocalSchedule
@@ -116,6 +121,9 @@ struct CalendarView: View {
     @Query private var localLogs: [LocalIntakeLog]
     @State private var selectedDate = Calendar.current.startOfDay(for: .now)
     @State private var showingAdd = false
+    @State private var singleDayRequest: SingleDayMedicationRequest?
+    @State private var deleteSingleDayTarget: LocalSchedule?
+    @State private var permissionWarning: String?
     @State private var isLoading = true
     @State private var error: String?
     @State private var makeupRequest: MakeupCheckInRequest?
@@ -167,7 +175,17 @@ struct CalendarView: View {
                     HStack(spacing: 12) {
                         Image(systemName: DosageFormIcon.symbol(item.icon)).foregroundStyle(.teal).frame(width: 34, height: 34).background(.teal.opacity(0.1), in: Circle())
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(item.drugName).fontWeight(.semibold)
+                            HStack(spacing: 6) {
+                                Text(item.drugName).fontWeight(.semibold)
+                                if item.isSingleDay {
+                                    Text("仅当日")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.teal.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.teal)
+                                }
+                            }
                             Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")").font(.caption).foregroundStyle(.secondary)
                             if let active {
                                 let extraSuffix = active.count > 1 ? "（共 \(active.count) 次）" : ""
@@ -206,6 +224,9 @@ struct CalendarView: View {
                         } else if isToday || isPastDay {
                             Button("补打卡") { beginMakeup(for: item) }.tint(.teal)
                         }
+                        if item.isSingleDay {
+                            Button("删除当日用药", role: .destructive) { deleteSingleDayTarget = item }
+                        }
                     }
                     .contextMenu {
                         if let active {
@@ -217,6 +238,11 @@ struct CalendarView: View {
                                 beginMakeup(for: item)
                             }
                         }
+                        if item.isSingleDay {
+                            Button("删除当日用药", systemImage: "trash", role: .destructive) {
+                                deleteSingleDayTarget = item
+                            }
+                        }
                     }
                 }
             }
@@ -225,11 +251,49 @@ struct CalendarView: View {
         .nativeGroupedListStyle()
         .navigationTitle(selectedDate.formatted(.dateTime.month(.wide)))
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    singleDayRequest = SingleDayMedicationRequest(date: selectedDate)
+                } label: {
+                    Label("当日用药", systemImage: "calendar.badge.plus")
+                }
+                .help("添加仅当日服用的自定义药物")
                 Button { showingAdd = true } label: { Label("添加提醒", systemImage: "plus") }
             }
         }
-        .sheet(isPresented: $showingAdd) { ScheduleEditorView { Task { await load() } } }
+        .sheet(isPresented: $showingAdd) {
+            ScheduleEditorView { warning in
+                if let warning { permissionWarning = warning }
+                Task { await load() }
+            }
+        }
+        .sheet(item: $singleDayRequest) { request in
+            SingleDayMedicationSheet(date: request.date) { warning in
+                if let warning { permissionWarning = warning }
+                Task { await load() }
+            }
+        }
+        .confirmationDialog(
+            "删除这条当日用药？",
+            isPresented: Binding(get: { deleteSingleDayTarget != nil }, set: { if !$0 { deleteSingleDayTarget = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let schedule = deleteSingleDayTarget {
+                Button("删除当日用药", role: .destructive) {
+                    deleteSingleDayTarget = nil
+                    Task { await deleteSingleDaySchedule(schedule) }
+                }
+            }
+        } message: {
+            if let schedule = deleteSingleDayTarget {
+                Text("将删除“\(schedule.drugName)”的当日用药计划；已记录的服药打卡会保留。")
+            }
+        }
+        .alert("通知权限未开启", isPresented: Binding(get: { permissionWarning != nil }, set: { if !$0 { permissionWarning = nil } })) {
+            Button("好", role: .cancel) { permissionWarning = nil }
+        } message: {
+            Text(permissionWarning ?? "")
+        }
         .sheet(item: $makeupRequest) { request in
             MakeupCheckInSheet(
                 schedule: request.schedule,
@@ -364,6 +428,220 @@ struct CalendarView: View {
             self.error = error.localizedDescription
         }
     }
+
+    private func deleteSingleDaySchedule(_ schedule: LocalSchedule) async {
+        do {
+            let logs = try modelContext.fetch(FetchDescriptor<LocalIntakeLog>())
+            for log in logs where log.scheduleID == schedule.id { log.capture(schedule, inferred: true) }
+            let deletedAt = Date.now
+            schedule.deletedAt = deletedAt
+            schedule.updatedAt = deletedAt
+            try modelContext.save()
+            try await ReminderService.refresh(context: modelContext)
+            error = nil
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct SingleDayMedicationSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    @Environment(DrugInteractionCoordinator.self) private var interactionCoordinator
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+
+    let date: Date
+    let onSave: (String?) -> Void
+
+    @State private var search = ""
+    @State private var selectedDrug: Drug?
+    @State private var customName = ""
+    @State private var customDosageForm = ""
+    @State private var specification = ""
+    @State private var dosage = ""
+    @State private var time: Date
+    @State private var logImmediately: Bool
+    @State private var notifications: Bool
+    @State private var isSaving = false
+    @State private var error: String?
+
+    private var isPastDay: Bool {
+        Calendar.current.startOfDay(for: date) < Calendar.current.startOfDay(for: .now)
+    }
+    private var isFutureDay: Bool {
+        Calendar.current.startOfDay(for: date) > Calendar.current.startOfDay(for: .now)
+    }
+
+    init(date: Date, onSave: @escaping (String?) -> Void) {
+        self.date = date
+        self.onSave = onSave
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        let target = calendar.startOfDay(for: date)
+        let defaultTime: Date
+        if calendar.isDateInToday(date) {
+            defaultTime = .now
+        } else {
+            defaultTime = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: target) ?? target
+        }
+        _time = State(initialValue: defaultTime)
+        _logImmediately = State(initialValue: target < today)
+        _notifications = State(initialValue: target >= today)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("当日用药（仅当日有效）") {
+                    LabeledContent("生效日期", value: date.formatted(date: .complete, time: .omitted))
+                    TextField("搜索药品库", text: $search)
+                    if let selectedDrug {
+                        HStack {
+                            Image(systemName: DosageFormIcon.symbol(selectedDrug.dosageForm)).foregroundStyle(.teal)
+                            VStack(alignment: .leading) {
+                                Text(selectedDrug.displayName)
+                                Text([selectedDrug.dosageForm, selectedDrug.specification].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("更换") { self.selectedDrug = nil; search = "" }
+                        }
+                    } else {
+                        ForEach(matchingDrugs) { drug in
+                            Button {
+                                selectedDrug = drug
+                                customName = drug.name
+                                specification = drug.specification ?? ""
+                                search = ""
+                            } label: {
+                                HStack {
+                                    Image(systemName: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal)
+                                    VStack(alignment: .leading) {
+                                        Text(drug.displayName)
+                                        Text([drug.dosageForm, drug.specification].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "plus.circle")
+                                }
+                            }.foregroundStyle(.primary)
+                        }
+                        if matchingDrugs.isEmpty && !search.isEmpty {
+                            Text("未找到药品；可直接填写自定义药名。").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || matchingDrugs.isEmpty {
+                            TextField("自定义药品名称", text: $customName)
+                        }
+                    }
+                    TextField("规格（选填）", text: $specification)
+                    if selectedDrug == nil {
+                        TextField("剂型（片剂、喷剂等，选填）", text: $customDosageForm)
+                    }
+                    TextField("本次剂量（如 1 片、200 mg）", text: $dosage)
+                }
+                Section("时间与提醒") {
+                    DatePicker("服药时间", selection: $time, displayedComponents: .hourAndMinute)
+                    if !isFutureDay {
+                        Toggle("保存并立即打卡", isOn: $logImmediately)
+                    }
+                    if !isPastDay && !logImmediately {
+                        Toggle("设置本机通知", isOn: $notifications)
+                    }
+                }
+                Section {
+                    Text("仅在 \(date.formatted(date: .abbreviated, time: .omitted)) 当天显示，不会重复到其他日期，也不会加入“常用药”列表。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("添加当日用药")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { Task { await save() } }
+                        .disabled(isSaving || (selectedDrug == nil && customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || dosage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .frame(minWidth: 340, minHeight: 460)
+    }
+
+    private var matchingDrugs: [Drug] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        return Array(localDrugs.filter {
+            $0.deletedAt == nil && (
+                $0.displayName.localizedCaseInsensitiveContains(query) ||
+                ($0.companyCN?.localizedCaseInsensitiveContains(query) ?? false) ||
+                ($0.specification?.localizedCaseInsensitiveContains(query) ?? false)
+            )
+        }.prefix(12).map(Drug.init(local:)))
+    }
+
+    private func save() async {
+        isSaving = true
+        defer { isSaving = false }
+        let calendar = Calendar.current
+        let dayStart = calendar.startOfDay(for: date)
+        let components = calendar.dateComponents([.hour, .minute], from: time)
+        let hour = components.hour ?? 9
+        let minute = components.minute ?? 0
+        let chosenTimestamp = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: dayStart) ?? dayStart
+        if logImmediately && chosenTimestamp > Date.now.addingTimeInterval(60) {
+            error = "立即打卡的时间不能晚于当前时间"
+            return
+        }
+
+        let shouldNotify = !isPastDay && !logImmediately && notifications
+        var permissionWarning: String? = nil
+        if shouldNotify {
+            let granted = await ReminderService.requestPermission()
+            if !granted {
+                permissionWarning = "当日用药已保存，但系统通知权限未开启；可在系统设置中允许 Concenter 发送通知。"
+            }
+        }
+
+        let dayString = ISO8601DateFormatter.concenterDate.string(from: dayStart)
+        let weekday = (calendar.component(.weekday, from: dayStart) + 5) % 7 + 1
+        let timeString = String(format: "%02d:%02d", hour, minute)
+        let drugName = selectedDrug?.name ?? customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let form = selectedDrug?.dosageForm ?? customDosageForm
+
+        let schedule = LocalSchedule(
+            drugID: selectedDrug?.id,
+            drugName: drugName,
+            specification: specification.trimmingCharacters(in: .whitespacesAndNewlines),
+            dosage: dosage.trimmingCharacters(in: .whitespacesAndNewlines),
+            reminderTime: timeString,
+            weekdays: String(weekday),
+            icon: DosageFormIcon.symbol(form),
+            notificationEnabled: shouldNotify,
+            startDate: dayString,
+            endDate: dayString
+        )
+        do {
+            modelContext.insert(schedule)
+            if logImmediately && !isFutureDay {
+                let actualDate = min(chosenTimestamp, Date.now)
+                let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: actualDate))
+                log.capture(schedule)
+                modelContext.insert(log)
+            }
+            try modelContext.save()
+            await ReminderService.schedule(schedule, context: modelContext)
+            let coordinator = interactionCoordinator
+            let context = modelContext
+            Task { await coordinator.autoCheck(schedule: schedule, context: context) }
+            onSave(permissionWarning)
+            dismiss()
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
+    }
 }
 
 private struct MakeupCheckInSheet: View {
@@ -413,7 +691,7 @@ struct ScheduleEditorView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(DrugInteractionCoordinator.self) private var interactionCoordinator
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
-    var onSave: () -> Void
+    var onSave: (String?) -> Void
     @State private var search = ""
     @State private var selectedDrug: Drug?
     @State private var customName = ""
@@ -506,11 +784,11 @@ struct ScheduleEditorView: View {
             modelContext.insert(schedule)
             try modelContext.save()
             await ReminderService.schedule(schedule, context: modelContext)
-            if !permissionGranted { error = "提醒已保存，但系统通知权限未开启；可在系统设置中允许通知。" }
+            let warning = (notifications && !permissionGranted) ? "提醒已保存，但系统通知权限未开启；可在系统设置中允许 Concenter 发送通知。" : nil
             let coordinator = interactionCoordinator
             let context = modelContext
             Task { await coordinator.autoCheck(schedule: schedule, context: context) }
-            onSave()
+            onSave(warning)
             dismiss()
         } catch { self.error = error.localizedDescription }
     }
@@ -520,12 +798,13 @@ struct CommonMedicationsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalSchedule.reminderTime) private var schedules: [LocalSchedule]
     @State private var showingAdd = false
+    @State private var permissionWarning: String?
     @State private var error: String?
     @State private var editing: LocalSchedule?
     @State private var showingConcentration = false
 
-    private var active: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && !$0.isArchived } }
-    private var archived: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && $0.isArchived } }
+    private var active: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && !$0.isArchived && !$0.isSingleDay } }
+    private var archived: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && $0.isArchived && !$0.isSingleDay } }
 
     var body: some View {
         List {
@@ -546,7 +825,17 @@ struct CommonMedicationsView: View {
                 Button { showingAdd = true } label: { Image(systemName: "plus") }
             }
         }
-        .sheet(isPresented: $showingAdd) { ScheduleEditorView { Task { await load() } } }
+        .sheet(isPresented: $showingAdd) {
+            ScheduleEditorView { warning in
+                if let warning { permissionWarning = warning }
+                Task { await load() }
+            }
+        }
+        .alert("通知权限未开启", isPresented: Binding(get: { permissionWarning != nil }, set: { if !$0 { permissionWarning = nil } })) {
+            Button("好", role: .cancel) { permissionWarning = nil }
+        } message: {
+            Text(permissionWarning ?? "")
+        }
         .navigationDestination(isPresented: $showingConcentration) { ConcentrationView() }
         .navigationDestination(item: $editing) { item in ScheduleActionsView(schedule: item) { Task { await load() } } }
         .task { await load() }
