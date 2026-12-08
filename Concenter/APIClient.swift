@@ -200,12 +200,12 @@ private struct XLSXExtractor {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("concenter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let archive = root.appendingPathComponent("input.zip")
-        try data.write(to: archive)
         try ZIPArchive.extract(data: data, to: root)
-        let shared = try sharedStrings(at: root.appendingPathComponent("xl/sharedStrings.xml"))
-        let sheetURL = root.appendingPathComponent("xl/worksheets/sheet1.xml")
-        guard FileManager.default.fileExists(atPath: sheetURL.path) else { throw APIError.server("工作簿不包含第一个工作表") }
+        let extractedFiles = allExtractedFiles(under: root)
+        let shared = try sharedStrings(in: extractedFiles)
+        guard let sheetURL = resolveFirstWorksheet(in: extractedFiles) else {
+            throw APIError.server("工作簿不包含第一个工作表")
+        }
         let parser = SheetXMLParser(shared: shared)
         let xml = XMLParser(contentsOf: sheetURL)
         guard let xml else { throw APIError.server("无法读取 Excel 工作表") }
@@ -214,14 +214,94 @@ private struct XLSXExtractor {
         return parser.rows
     }
 
-    private func sharedStrings(at url: URL) throws -> [String] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+    private func allExtractedFiles(under root: URL) -> [String: URL] {
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        let basePath = resolvedRoot.path
+        var map: [String: URL] = [:]
+        guard let enumerator = FileManager.default.enumerator(at: resolvedRoot, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return map
+        }
+        for case let fileURL as URL in enumerator {
+            guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            let full = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard full.hasPrefix(basePath + "/") else { continue }
+            let relative = String(full.dropFirst(basePath.count + 1))
+            map[relative.lowercased()] = fileURL
+        }
+        return map
+    }
+
+    private func resolveFirstWorksheet(in files: [String: URL]) -> URL? {
+        // 1. Try resolving via xl/workbook.xml + xl/_rels/workbook.xml.rels
+        if let wbURL = files["xl/workbook.xml"],
+           let relsURL = files["xl/_rels/workbook.xml.rels"],
+           let firstRelID = WorkbookFirstSheetParser.firstSheetRelID(at: wbURL),
+           let target = WorkbookRelsParser.target(forRelID: firstRelID, at: relsURL) {
+            let normalizedTarget = target
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let candidate = normalizedTarget.lowercased().hasPrefix("xl/")
+                ? normalizedTarget.lowercased()
+                : "xl/\(normalizedTarget.lowercased())"
+            if let found = files[candidate] { return found }
+        }
+        // 2. Standard path (case-insensitive)
+        if let standard = files["xl/worksheets/sheet1.xml"] { return standard }
+        // 3. Fallback: first worksheet XML in xl/worksheets/ (e.g. sheet2.xml or sheet.xml)
+        let worksheetKeys = files.keys
+            .filter { $0.hasPrefix("xl/worksheets/") && $0.hasSuffix(".xml") && !$0.contains("/_rels/") }
+            .sorted()
+        if let first = worksheetKeys.first { return files[first] }
+        return nil
+    }
+
+    private func sharedStrings(in files: [String: URL]) throws -> [String] {
+        guard let url = files["xl/sharedstrings.xml"] else { return [] }
         let parser = SharedStringsXMLParser()
         let xml = XMLParser(contentsOf: url)
         guard let xml else { return [] }
         xml.delegate = parser
         guard xml.parse() else { throw APIError.server("Excel 字符串表解析失败") }
         return parser.values
+    }
+}
+
+private final class WorkbookFirstSheetParser: NSObject, XMLParserDelegate {
+    private var relID: String?
+
+    static func firstSheetRelID(at url: URL) -> String? {
+        guard let xml = XMLParser(contentsOf: url) else { return nil }
+        let parser = WorkbookFirstSheetParser()
+        xml.delegate = parser
+        _ = xml.parse()
+        return parser.relID
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String]) {
+        guard relID == nil else { return }
+        if elementName == "sheet" || elementName.hasSuffix(":sheet") {
+            if let id = attributes["r:id"] ?? attributes["id"] {
+                relID = id
+            }
+        }
+    }
+}
+
+private final class WorkbookRelsParser: NSObject, XMLParserDelegate {
+    private var targets: [String: String] = [:]
+
+    static func target(forRelID id: String, at url: URL) -> String? {
+        guard let xml = XMLParser(contentsOf: url) else { return nil }
+        let parser = WorkbookRelsParser()
+        xml.delegate = parser
+        _ = xml.parse()
+        return parser.targets[id]
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String]) {
+        if elementName == "Relationship", let id = attributes["Id"], let target = attributes["Target"] {
+            targets[id] = target
+        }
     }
 }
 
@@ -252,10 +332,13 @@ private enum ZIPArchive {
                   totalOutputSize <= maximumTotalSize - uncompressedSize else {
                 throw APIError.server("XLSX 解压内容超过大小限制或压缩目录无效")
             }
-            let path = String(bytes: bytes[(cursor + 46)..<(cursor + 46 + nameLength)], encoding: .utf8) ?? ""
+            let rawPath = String(bytes: bytes[(cursor + 46)..<(cursor + 46 + nameLength)], encoding: .utf8) ?? ""
+            var path = rawPath.replacingOccurrences(of: "\\", with: "/")
+            while path.hasPrefix("./") { path = String(path.dropFirst(2)) }
+            while path.hasPrefix("/") { path = String(path.dropFirst()) }
             totalOutputSize += uncompressedSize
             cursor += 46 + nameLength + extraLength + commentLength
-            guard !path.hasPrefix("/"), !path.split(separator: "/").contains(".."), localOffset + 30 <= bytes.count,
+            guard !path.isEmpty, !path.split(separator: "/").contains(".."), localOffset + 30 <= bytes.count,
                   u32(bytes, localOffset) == 0x04034b50 else { continue }
             let localName = Int(u16(bytes, localOffset + 26)), localExtra = Int(u16(bytes, localOffset + 28))
             let start = localOffset + 30 + localName + localExtra
@@ -268,8 +351,9 @@ private enum ZIPArchive {
             default: continue
             }
             guard output.count == uncompressedSize else { throw APIError.server("XLSX 解压后的文件大小不匹配") }
-            let destination = root.appendingPathComponent(path).standardizedFileURL
-            guard destination.path.hasPrefix(root.standardizedFileURL.path + "/") else { continue }
+            let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+            let destination = resolvedRoot.appendingPathComponent(path).standardizedFileURL
+            guard destination.path.hasPrefix(resolvedRoot.path + "/") else { continue }
             if path.hasSuffix("/") { try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true) }
             else {
                 try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)

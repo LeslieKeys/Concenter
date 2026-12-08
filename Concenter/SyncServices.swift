@@ -85,29 +85,34 @@ enum WebDAVSyncService {
     }
 
     static func pull(context: ModelContext, config: WebDAVConfig, mode: WebDAVReadMode = .merge) async throws -> WebDAVRemoteSummary {
+        let (base, _) = try validatedEndpoint(config: config)
         let remote = try await fetchRemote(config: config)
         switch mode {
         case .merge:
-            let local = try await makePackage(context: context)
+            let (local, _) = try await makePackage(context: context)
             let merged = try merge(local: local, remote: remote)
-            do { try await apply(merged, context: context) }
+            do { _ = try await apply(merged, context: context, base: base, config: config) }
             catch {
                 context.rollback()
                 throw error
             }
         case .overwriteLocal:
-            do { try await replaceLocal(with: remote, context: context) }
+            do { try await replaceLocal(with: remote, context: context, base: base, config: config) }
             catch {
                 context.rollback()
                 throw error
             }
         }
+        let remotePDFCount = max(
+            remote.pdfs.count,
+            remote.drugs.filter { $0.deletedAt == nil && ($0.pdfFilename?.isEmpty == false) }.count
+        )
         return WebDAVRemoteSummary(
             exportedAt: remote.exportedAt,
             activeDrugCount: remote.drugs.filter { $0.deletedAt == nil }.count,
             activeScheduleCount: remote.schedules.filter { $0.deletedAt == nil && !$0.isArchived }.count,
             takenLogCount: remote.logs.filter { $0.status == LocalIntakeLog.statusTaken }.count,
-            pdfCount: remote.pdfs.count,
+            pdfCount: remotePDFCount,
             mode: mode
         )
     }
@@ -118,7 +123,7 @@ enum WebDAVSyncService {
         let (base, endpoint) = try validatedEndpoint(config: config)
 
         for attempt in 0..<maxConflictRetries {
-            let local = try await makePackage(context: context)
+            let (local, localPDFPaths) = try await makePackage(context: context)
             let remote: SyncPackage?
             let strongETag: String?
             let hadWeakETag: Bool
@@ -147,7 +152,19 @@ enum WebDAVSyncService {
             }
 
             let merged = try merge(local: local, remote: remote)
-            let encoded = try JSONEncoder.sync.encode(merged)
+
+            // Upload all referenced local PDFs as real .pdf files in <parent>/pdfs/ before updating the manifest JSON.
+            let uploadedPDFCount = try await uploadMissingPDFs(
+                merged: merged,
+                localPDFPaths: localPDFPaths,
+                base: base,
+                config: config
+            )
+
+            // Keep JSON lightweight by storing PDFs as separate files in WebDAV pdfs/ folder.
+            var manifest = merged
+            manifest.pdfs = [:]
+            let encoded = try JSONEncoder.sync.encode(manifest)
             var putHeaders: [String: String] = [:]
             if remote == nil {
                 putHeaders["If-None-Match"] = "*"
@@ -175,23 +192,103 @@ enum WebDAVSyncService {
                 throw error
             }
 
-            do { try await apply(merged, context: context) }
+            let downloadedPDFCount: Int
+            do { downloadedPDFCount = try await apply(merged, context: context, base: base, config: config) }
             catch {
                 context.rollback()
                 throw error
             }
-            let timestamp = merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
+            var notes: [String] = []
+            if uploadedPDFCount > 0 { notes.append("上传 \(uploadedPDFCount) 份 PDF") }
+            if downloadedPDFCount > 0 { notes.append("下载 \(downloadedPDFCount) 份 PDF") }
             if remote != nil && strongETag == nil {
                 if remoteLastModified != nil {
                     let reason = hadWeakETag ? "服务器仅返回弱 ETag" : "服务器未返回 ETag"
-                    return "\(timestamp)（\(reason)，已降级为秒级 Last-Modified 校验）"
+                    notes.append("\(reason)，已降级为秒级 Last-Modified 校验")
+                } else {
+                    let reason = hadWeakETag ? "服务器仅返回弱 ETag 且无 Last-Modified" : "服务器未返回 ETag/Last-Modified"
+                    notes.append("\(reason)，未启用并发校验")
                 }
-                let reason = hadWeakETag ? "服务器仅返回弱 ETag 且无 Last-Modified" : "服务器未返回 ETag/Last-Modified"
-                return "\(timestamp)（\(reason)，未启用并发校验）"
             }
-            return timestamp
+            let timestamp = merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
+            return notes.isEmpty ? timestamp : "\(timestamp)（\(notes.joined(separator: "；"))）"
         }
         throw SyncError.message("WebDAV 同步冲突重试次数已达上限，请稍后再试。")
+    }
+
+    private static func remotePDFRelativePath(remotePath: String, filename: String) -> String {
+        let leaf = URL(fileURLWithPath: filename).lastPathComponent
+        let parent = remotePath.split(separator: "/").dropLast().map(String.init)
+        return (parent + ["pdfs", leaf]).joined(separator: "/")
+    }
+
+    private static func uploadMissingPDFs(
+        merged: SyncPackage,
+        localPDFPaths: [String: String],
+        base: URL,
+        config: WebDAVConfig
+    ) async throws -> Int {
+        let referencedFilenames = Set(merged.drugs.filter { $0.deletedAt == nil }.compactMap(\.pdfFilename))
+        var uploaded = 0
+        for filename in referencedFilenames.sorted() {
+            guard let localPath = localPDFPaths[filename],
+                  FileManager.default.fileExists(atPath: localPath) else { continue }
+            let pdfRelPath = remotePDFRelativePath(remotePath: config.remotePath, filename: filename)
+            let pdfURL = try resourceURL(base: base, path: pdfRelPath)
+            var existsRemotely = false
+            do {
+                _ = try await requestWithResponse(
+                    url: pdfURL,
+                    method: "HEAD",
+                    headers: ["Accept": "*/*"],
+                    username: config.username,
+                    password: config.password,
+                    accepted: [200, 204]
+                )
+                existsRemotely = true
+            } catch {
+                existsRemotely = false
+            }
+            if existsRemotely { continue }
+
+            let data = try Data(contentsOf: URL(fileURLWithPath: localPath))
+            try await putWithCollectionRetry(
+                base: base,
+                endpoint: pdfURL,
+                remotePath: pdfRelPath,
+                body: data,
+                headers: ["Content-Type": "application/pdf", "Accept": "*/*"],
+                username: config.username,
+                password: config.password
+            )
+            uploaded += 1
+        }
+        return uploaded
+    }
+
+    private static func downloadRemotePDF(
+        filename: String,
+        inlinePDFs: [String: String],
+        base: URL,
+        config: WebDAVConfig
+    ) async throws -> Data? {
+        if let encoded = inlinePDFs[filename], let data = Data(base64Encoded: encoded) {
+            return data
+        }
+        let pdfRelPath = remotePDFRelativePath(remotePath: config.remotePath, filename: filename)
+        let pdfURL = try resourceURL(base: base, path: pdfRelPath)
+        do {
+            return try await request(
+                url: pdfURL,
+                method: "GET",
+                headers: ["Accept": "application/pdf, */*"],
+                username: config.username,
+                password: config.password
+            )
+        } catch let error as SyncError {
+            if case .notFound = error { return nil }
+            throw error
+        }
     }
 
     private static func putWithCollectionRetry(
@@ -241,17 +338,19 @@ enum WebDAVSyncService {
         return (base, endpoint)
     }
 
-    private static func makePackage(context: ModelContext) async throws -> SyncPackage {
+    private static func makePackage(context: ModelContext) async throws -> (package: SyncPackage, localPDFPaths: [String: String]) {
         let drugs = try context.fetch(FetchDescriptor<LocalDrug>())
         let schedules = try context.fetch(FetchDescriptor<LocalSchedule>())
         let logs = try context.fetch(FetchDescriptor<LocalIntakeLog>())
         let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first ?? LocalPreferences()
-        var files: [String: String] = [:]
-        let syncDrugs = try drugs.map { drug -> SyncDrug in
+        var localPDFPaths: [String: String] = [:]
+        let syncDrugs = drugs.map { drug -> SyncDrug in
             var pdfFilename: String?
             if drug.deletedAt == nil, let path = drug.instructionPDFURL, FileManager.default.fileExists(atPath: path) {
-                let filename = "\(drug.id)-\(URL(fileURLWithPath: path).lastPathComponent)"
-                files[filename] = try Data(contentsOf: URL(fileURLWithPath: path)).base64EncodedString()
+                let leaf = URL(fileURLWithPath: path).lastPathComponent
+                let prefix = "\(drug.id)-"
+                let filename = leaf.hasPrefix(prefix) ? leaf : "\(prefix)\(leaf)"
+                localPDFPaths[filename] = path
                 pdfFilename = filename
             }
             return SyncDrug(id: drug.id, name: drug.name, tradeName: drug.tradeName, approvalNumber: drug.approvalNumber,
@@ -260,12 +359,13 @@ enum WebDAVSyncService {
                             drugCodeRemark: drug.drugCodeRemark, halflifeHours: drug.halflifeHours,
                              tmaxHours: drug.tmaxHours, pdfFilename: pdfFilename, customCurveJSON: drug.customCurveJSON, updatedAt: drug.updatedAt, deletedAt: drug.deletedAt)
         }
-        return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: syncDrugs,
+        let package = SyncPackage(formatVersion: 2, exportedAt: .now, drugs: syncDrugs,
             schedules: schedules.map { SyncSchedule(id: $0.id, drugID: $0.drugID, drugName: $0.drugName, specification: $0.specification,
                 dosage: $0.dosage, reminderTime: $0.reminderTime, weekdays: $0.weekdays, icon: $0.icon,
                  isArchived: $0.isArchived, notificationEnabled: $0.notificationEnabled, startDate: $0.startDate, endDate: $0.endDate, updatedAt: $0.updatedAt, deletedAt: $0.deletedAt) },
             logs: logs.map { SyncLog(id: $0.id, scheduleID: $0.scheduleID, actualTime: $0.actualTime, status: $0.status, updatedAt: $0.updatedAt, drugID: $0.drugID, dosage: $0.dosage, snapshotInferred: $0.snapshotInferred) },
-            preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.effectiveNotificationsUpdatedAt), pdfs: files)
+            preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.effectiveNotificationsUpdatedAt), pdfs: [:])
+        return (package, localPDFPaths)
     }
 
     static func merge(local: SyncPackage, remote: SyncPackage?) throws -> SyncPackage {
@@ -280,7 +380,14 @@ enum WebDAVSyncService {
             }
             return Array(values.values)
         }
-        let drugs = newer(local.drugs, remote.drugs, id: { String($0.id) }, date: \.updatedAt)
+        var drugs = newer(local.drugs, remote.drugs, id: { String($0.id) }, date: \.updatedAt)
+        let localDrugsByID = Dictionary(local.drugs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let remoteDrugsByID = Dictionary(remote.drugs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for idx in drugs.indices where drugs[idx].deletedAt == nil && drugs[idx].pdfFilename == nil {
+            if let fallback = localDrugsByID[drugs[idx].id]?.pdfFilename ?? remoteDrugsByID[drugs[idx].id]?.pdfFilename {
+                drugs[idx].pdfFilename = fallback
+            }
+        }
         let schedules = newer(local.schedules, remote.schedules, id: { String($0.id) }, date: \.updatedAt)
         var logs = newer(local.logs, remote.logs, id: { $0.id.uuidString }, date: \.updatedAt)
         let snapshots = (local.logs + remote.logs).filter { $0.dosage != nil }.sorted {
@@ -317,14 +424,20 @@ enum WebDAVSyncService {
         return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: drugs, schedules: schedules, logs: logs, preferences: preferences, pdfs: pdfs)
     }
 
-    private static func apply(_ package: SyncPackage, context: ModelContext) async throws {
+    private static func apply(_ package: SyncPackage, context: ModelContext, base: URL, config: WebDAVConfig) async throws -> Int {
         var filesToDelete: [String] = []
         var filesCreated: [String] = []
+        var downloadedPDFCount = 0
+        let pdfDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DrugInstructions", isDirectory: true)
         let currentDrugs = try context.fetch(FetchDescriptor<LocalDrug>())
         for item in package.drugs {
-            if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
+            let existing = currentDrugs.first(where: { $0.id == item.id })
+            let existingHasValidPDF = existing?.instructionPDFURL.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            let needsPDFBackfill = item.deletedAt == nil && item.pdfFilename != nil && !existingHasValidPDF
+            if let existing, existing.updatedAt >= item.updatedAt, !needsPDFBackfill { continue }
             if let deletedAt = item.deletedAt {
-                let drug = currentDrugs.first(where: { $0.id == item.id }) ?? LocalDrug(id: item.id, name: item.name)
+                let drug = existing ?? LocalDrug(id: item.id, name: item.name)
                 let path = drug.instructionPDFURL
                 drug.deletedAt = deletedAt
                 drug.updatedAt = item.updatedAt
@@ -333,19 +446,32 @@ enum WebDAVSyncService {
                 if let path { filesToDelete.append(path) }
                 continue
             }
-            if let current = currentDrugs.first(where: { $0.id == item.id }), current.updatedAt >= item.updatedAt { continue }
             let pdfPath: String?
-            if let filename = item.pdfFilename, let encoded = package.pdfs[filename], let data = Data(base64Encoded: encoded) {
-                let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DrugInstructions", isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if let filename = item.pdfFilename {
                 let leaf = URL(fileURLWithPath: filename).lastPathComponent
-                let url = directory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
-                try data.write(to: url, options: .atomic)
-                filesCreated.append(url.path)
-                pdfPath = url.path
-            } else if let current = currentDrugs.first(where: { $0.id == item.id }) {
-                pdfPath = current.instructionPDFURL
-            } else { pdfPath = nil }
+                if let currentPath = existing?.instructionPDFURL,
+                   FileManager.default.fileExists(atPath: currentPath),
+                   URL(fileURLWithPath: currentPath).lastPathComponent == leaf
+                       || URL(fileURLWithPath: currentPath).lastPathComponent == "\(item.id)-\(leaf)"
+                       || leaf == "\(item.id)-\(URL(fileURLWithPath: currentPath).lastPathComponent)" {
+                    pdfPath = currentPath
+                } else if let data = try await downloadRemotePDF(filename: filename, inlinePDFs: package.pdfs, base: base, config: config) {
+                    try FileManager.default.createDirectory(at: pdfDirectory, withIntermediateDirectories: true)
+                    let url = pdfDirectory.appendingPathComponent(leaf)
+                    try data.write(to: url, options: .atomic)
+                    filesCreated.append(url.path)
+                    downloadedPDFCount += 1
+                    pdfPath = url.path
+                } else {
+                    pdfPath = existing?.instructionPDFURL
+                }
+            } else {
+                pdfPath = existing?.instructionPDFURL
+            }
+            if let drug = existing, drug.updatedAt >= item.updatedAt {
+                drug.instructionPDFURL = pdfPath
+                continue
+            }
             let values = (name: item.name, trade: item.tradeName, approval: item.approvalNumber, company: item.companyCN,
                 companyEN: item.companyEN, mah: item.mahCN, mahEN: item.mahEN, form: item.dosageForm, specification: item.specification,
                 code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfPath, customCurve: item.customCurveJSON, date: item.updatedAt)
@@ -414,9 +540,10 @@ enum WebDAVSyncService {
         }
         for path in Set(filesToDelete) { try? FileManager.default.removeItem(atPath: path) }
         try? await ReminderService.refresh(context: context)
+        return downloadedPDFCount
     }
 
-    private static func replaceLocal(with package: SyncPackage, context: ModelContext) async throws {
+    private static func replaceLocal(with package: SyncPackage, context: ModelContext, base: URL, config: WebDAVConfig) async throws {
         var filesToDelete: [String] = []
         var filesCreated: [String] = []
         let pdfDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -433,11 +560,10 @@ enum WebDAVSyncService {
             let pdfPath: String?
             if item.deletedAt == nil,
                let filename = item.pdfFilename,
-               let encoded = package.pdfs[filename],
-               let data = Data(base64Encoded: encoded) {
+               let data = try await downloadRemotePDF(filename: filename, inlinePDFs: package.pdfs, base: base, config: config) {
                 try FileManager.default.createDirectory(at: pdfDirectory, withIntermediateDirectories: true)
                 let leaf = URL(fileURLWithPath: filename).lastPathComponent
-                let url = pdfDirectory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
+                let url = pdfDirectory.appendingPathComponent(leaf)
                 try data.write(to: url, options: .atomic)
                 filesCreated.append(url.path)
                 pdfPath = url.path
