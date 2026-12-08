@@ -1,6 +1,5 @@
 import Foundation
 import SwiftData
-import EventKit
 import Security
 #if os(iOS) || os(visionOS)
 import BackgroundTasks
@@ -311,98 +310,6 @@ enum WebDAVSyncService {
             throw SyncError.status(response.statusCode, method: method, url: url.absoluteString)
         }
         return data
-    }
-}
-
-enum AppleCalendarService {
-    static func scheduleID(in notes: String?) -> Int? {
-        guard let line = notes?.components(separatedBy: .newlines).first,
-              line.hasPrefix("concenter-calendar-schedule:") else { return nil }
-        return Int(line.dropFirst("concenter-calendar-schedule:".count))
-    }
-
-    private static func authorizedStore() async throws -> EKEventStore {
-        let store = EKEventStore()
-        let granted: Bool
-        if #available(iOS 17.0, macOS 14.0, visionOS 1.0, *) { granted = try await store.requestFullAccessToEvents() }
-        else { granted = try await store.requestAccess(to: .event) }
-        guard granted else { throw SyncError.message("没有获得 Apple 日历访问权限") }
-        return store
-    }
-
-    private static func eventSearchRange() -> (start: Date, end: Date) {
-        let now = Date.now
-        let years: Double = 100
-        let secondsPerYear = 365.25 * 24 * 60 * 60
-        return (now.addingTimeInterval(-years * secondsPerYear), now.addingTimeInterval(years * secondsPerYear))
-    }
-
-    static func sync(_ schedules: [LocalSchedule]) async throws -> String {
-        let store = try await authorizedStore()
-        let calendar: EKCalendar
-        if let existingCalendar = store.calendars(for: .event).first(where: { $0.title == "Concenter" }) {
-            calendar = existingCalendar
-        } else {
-            let value = EKCalendar(for: .event, eventStore: store); value.title = "Concenter"
-            value.source = store.defaultCalendarForNewEvents?.source ?? store.sources.first(where: { $0.sourceType == .local })
-            guard value.source != nil else { throw SyncError.message("找不到可用于创建事件的日历账户") }
-            try store.saveCalendar(value, commit: true)
-            calendar = value
-        }
-        let range = eventSearchRange()
-        let existing = store.events(matching: store.predicateForEvents(withStart: range.start, end: range.end, calendars: [calendar]))
-        var byID: [String: EKEvent] = [:]
-        let activeIDs = Set(schedules.filter { $0.deletedAt == nil && !$0.isArchived }.map(\.id))
-        for event in existing {
-            guard let id = scheduleID(in: event.notes) else { continue }
-            guard activeIDs.contains(id) else { try store.remove(event, span: .futureEvents, commit: true); continue }
-            let key = String(id)
-            if byID[key] != nil { try store.remove(event, span: .futureEvents, commit: true) }
-            else { byID[key] = event }
-        }
-        for schedule in schedules {
-            let key = String(schedule.id)
-            guard schedule.deletedAt == nil, !schedule.isArchived else { continue }
-            guard let next = schedule.nextOccurrence(after: .now) else {
-                if let old = byID[key] { try store.remove(old, span: .futureEvents, commit: true) }
-                continue
-            }
-            let event = byID[key] ?? EKEvent(eventStore: store)
-            event.calendar = calendar
-            event.title = "用药：\(schedule.drugName)（\(schedule.dosage)）"
-            event.notes = "concenter-calendar-schedule:\(key)\n规格：\(schedule.specification)"
-            configure(event, schedule: schedule, next: next)
-            try store.save(event, span: .futureEvents, commit: true)
-        }
-        return "已同步 \(schedules.filter { $0.deletedAt == nil && !$0.isArchived && $0.nextOccurrence(after: .now) != nil }.count) 个日历事件"
-    }
-
-    static func removeManagedEvents() async throws -> String {
-        let store = try await authorizedStore()
-        guard let calendar = store.calendars(for: .event).first(where: { $0.title == "Concenter" }) else {
-            return "未找到 Concenter 日历，无需清理"
-        }
-        let range = eventSearchRange()
-        let events = store.events(matching: store.predicateForEvents(withStart: range.start, end: range.end, calendars: [calendar]))
-        let managed = events.filter { scheduleID(in: $0.notes) != nil }
-        for event in managed { try store.remove(event, span: .futureEvents, commit: true) }
-        return managed.isEmpty ? "未找到需要移除的日历事件" : "已移除 \(managed.count) 个日历事件"
-    }
-
-    static func configure(_ event: EKEvent, schedule: LocalSchedule, next: Date, calendar: Calendar = .current) {
-        event.startDate = next
-        event.endDate = next.addingTimeInterval(15 * 60)
-        event.alarms = [EKAlarm(relativeOffset: 0)]
-        let weekdays = schedule.weekdaySet.isEmpty ? Set(1...7) : schedule.weekdaySet
-        let days = weekdays.sorted().compactMap { day -> EKRecurrenceDayOfWeek? in
-            guard let weekday = EKWeekday(rawValue: ReminderService.calendarWeekday(day)) else { return nil }
-            return EKRecurrenceDayOfWeek(weekday)
-        }
-        let end = schedule.endDate.flatMap { LocalSchedule.localDate($0, calendar: calendar) }
-            .flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }
-            .map { EKRecurrenceEnd(end: $0.addingTimeInterval(-1)) }
-        event.recurrenceRules = [EKRecurrenceRule(recurrenceWith: .weekly, interval: 1, daysOfTheWeek: days,
-            daysOfTheMonth: nil, monthsOfTheYear: nil, weeksOfTheYear: nil, daysOfTheYear: nil, setPositions: nil, end: end)]
     }
 }
 

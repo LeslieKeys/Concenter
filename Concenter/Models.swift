@@ -124,6 +124,7 @@ import SwiftData
     // Retained for compatibility with existing stores; credentials are stored only in Keychain.
     var webDAVPassword: String
     var webDAVRemotePath: String
+    // Retained for compatibility with existing SwiftData stores and WebDAV packages.
     var remindersSyncEnabled: Bool
     var lastSyncedAt: Date?
     var drugInteractionCheckEnabled: Bool = true

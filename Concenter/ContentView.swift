@@ -13,6 +13,7 @@ struct ContentView: View {
 
     var body: some View {
         mainInterface
+        .environment(interactionCoordinator)
         .tint(Color.accentColor)
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -26,12 +27,6 @@ struct ContentView: View {
         .alert("通知更新失败", isPresented: Binding(get: { reminderError != nil }, set: { if !$0 { reminderError = nil } })) {
             Button("好", role: .cancel) { reminderError = nil }
         } message: { Text(reminderError ?? "") }
-        .confirmationDialog("发送新药信息进行相互作用筛查？", isPresented: Binding(get: { interactionCoordinator.pendingDrug != nil }, set: { if !$0 { interactionCoordinator.pendingDrug = nil } }), titleVisibility: .visible) {
-            Button("发送并检查") { Task { await interactionCoordinator.confirm(modelContext) } }
-            Button("暂不检查", role: .cancel) { interactionCoordinator.pendingDrug = nil }
-        } message: {
-            if let drug = interactionCoordinator.pendingDrug { Text("将向 DeepSeek 发送当前常用药名称及“\(drug.displayName)”以检查潜在相互作用。") }
-        }
         .alert("药物相互作用提示", isPresented: Binding(get: { interactionCoordinator.assessment != nil || interactionCoordinator.error != nil }, set: { if !$0 { interactionCoordinator.assessment = nil; interactionCoordinator.error = nil } })) {
             Button("我已了解", role: .cancel) { interactionCoordinator.assessment = nil; interactionCoordinator.error = nil }
         } message: {
@@ -384,6 +379,7 @@ private struct MakeupCheckInSheet: View {
 struct ScheduleEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @Environment(DrugInteractionCoordinator.self) private var interactionCoordinator
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     var onSave: () -> Void
     @State private var search = ""
@@ -479,11 +475,9 @@ struct ScheduleEditorView: View {
             try modelContext.save()
             await ReminderService.schedule(schedule, context: modelContext)
             if !permissionGranted { error = "提醒已保存，但系统通知权限未开启；可在系统设置中允许通知。" }
-            if let preference = try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first, preference.remindersSyncEnabled {
-                let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-                do { _ = try await AppleCalendarService.sync(schedules) }
-                catch { self.error = "提醒已保存，但同步到 Apple 日历失败：\(error.localizedDescription)" }
-            }
+            let coordinator = interactionCoordinator
+            let context = modelContext
+            Task { await coordinator.autoCheck(schedule: schedule, context: context) }
             onSave()
             dismiss()
         } catch { self.error = error.localizedDescription }
@@ -568,9 +562,6 @@ struct ScheduleActionsView: View {
                         Task {
                             do {
                                 try await ReminderService.refresh(context: modelContext)
-                                if try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first?.remindersSyncEnabled == true {
-                                    _ = try await AppleCalendarService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
-                                }
                                 onChange()
                             } catch { deletionError = error.localizedDescription }
                         }
@@ -600,9 +591,6 @@ struct ScheduleActionsView: View {
                     Task {
                         do {
                             try await ReminderService.refresh(context: modelContext)
-                            if try modelContext.fetch(FetchDescriptor<LocalPreferences>()).first?.remindersSyncEnabled == true {
-                                _ = try await AppleCalendarService.sync(modelContext.fetch(FetchDescriptor<LocalSchedule>()))
-                            }
                             dismiss()
                         } catch { deletionError = error.localizedDescription }
                     }
@@ -621,15 +609,55 @@ struct ScheduleActionsView: View {
     }
 }
 
+private enum CurveWindowMode: String, CaseIterable, Identifiable {
+    case aroundNow
+    case past
+    case future
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .aroundNow: "前后各 n 小时"
+        case .past: "最近 n 小时"
+        case .future: "未来 n 小时"
+        }
+    }
+
+    func bounds(hours: Double) -> (start: Double, end: Double) {
+        switch self {
+        case .aroundNow: (-hours, hours)
+        case .past: (-hours, 0)
+        case .future: (0, hours)
+        }
+    }
+
+    func summary(hours: Int) -> String {
+        switch self {
+        case .aroundNow: "当前时间前后各 \(hours) 小时"
+        case .past: "最近 \(hours) 小时内"
+        case .future: "未来 \(hours) 小时内"
+        }
+    }
+}
+
 struct ConcentrationView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     @Query private var intakeLogs: [LocalIntakeLog]
     @Query private var schedules: [LocalSchedule]
+    @AppStorage("concentrationWindowHours") private var windowHours = 24.0
+    @AppStorage("concentrationWindowMode") private var windowModeRaw = CurveWindowMode.aroundNow.rawValue
     @State private var selectedDrugID: Int?
-    @State private var windowHours = 24.0
+    @State private var customHoursText = ""
     @State private var selectedCurveHour: Double?
     @State private var error: String?
+
+    private let quickHourPresets = [6, 12, 24, 48, 72, 168]
+    private var windowMode: CurveWindowMode {
+        CurveWindowMode(rawValue: windowModeRaw) ?? .aroundNow
+    }
+    private var clampedHours: Double { min(max(windowHours.rounded(), 1), 720) }
+    private var windowBounds: (start: Double, end: Double) { windowMode.bounds(hours: clampedHours) }
 
     private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
     private var selectedDrug: Drug? { drugs.first { $0.id == selectedDrugID } ?? drugs.first }
@@ -650,9 +678,10 @@ struct ConcentrationView: View {
                   let amount = DoseAmount.parse(dosage) else { return nil }
             return (log.date, amount)
         }
+        let bounds = windowBounds
         let result = ConcentrationModel.curve(doses: doses.map {
             ConcentrationModel.Dose(hour: $0.date.timeIntervalSince(now) / 3600, amount: $0.amount)
-        }, halfLife: halfLife, tmax: tmax, windowHours: windowHours)
+        }, halfLife: halfLife, tmax: tmax, startHour: bounds.start, endHour: bounds.end)
         guard !result.incompatibleUnits else {
             return ([], 0, "服药记录的剂量单位无法统一，请核对质量、体积或片数单位。")
         }
@@ -672,6 +701,8 @@ struct ConcentrationView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
         let result = curve(at: timeline.date)
+        let bounds = windowBounds
+        let activeHours = Int(clampedHours)
         List {
             Section("药代动力学模拟") {
                 if drugs.isEmpty { ContentUnavailableView("暂无曲线数据", systemImage: "chart.xyaxis.line", description: Text("药品需要同时包含达峰时间与半衰期")) }
@@ -679,23 +710,67 @@ struct ConcentrationView: View {
                     Picker("药品", selection: Binding(get: { selectedDrug?.id }, set: { selectedDrugID = $0 })) {
                         ForEach(drugs) { drug in Text(drug.displayName).tag(Optional(drug.id)) }
                     }
-                    Stepper(value: $windowHours, in: 1...168, step: 1) {
-                        LabeledContent("显示范围（当前时间前后）", value: "各 \(Int(windowHours)) 小时")
+                    Picker("时间范围", selection: $windowModeRaw) {
+                        ForEach(CurveWindowMode.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: windowModeRaw) { _, _ in selectedCurveHour = nil }
+                    HStack(spacing: 10) {
+                        Text("自定义小时数 (n)")
+                        Spacer()
+                        TextField("小时", text: $customHoursText)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 72)
+                            #if os(iOS) || os(visionOS)
+                            .keyboardType(.numberPad)
+                            #endif
+                            .onSubmit { applyCustomHours() }
+                        Text("小时").foregroundStyle(.secondary)
+                        Button("应用") { applyCustomHours() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    Stepper(value: $windowHours, in: 1...720, step: 1) {
+                        LabeledContent("当前显示", value: windowMode.summary(hours: activeHours))
+                    }
+                    .onChange(of: windowHours) { _, newValue in
+                        customHoursText = String(Int(min(max(newValue.rounded(), 1), 720)))
+                        selectedCurveHour = nil
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(quickHourPresets, id: \.self) { hours in
+                                Button("\(hours)小时") {
+                                    windowHours = Double(hours)
+                                    customHoursText = String(hours)
+                                    selectedCurveHour = nil
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(activeHours == hours ? .teal : .secondary)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
                     if let warning = result.warning { Text(warning).foregroundStyle(.orange) }
                      if !result.points.isEmpty {
+                         let selectedPoint = selectedCurveHour.flatMap { target in
+                             result.points.min(by: { abs($0.hour - target) < abs($1.hour - target) })
+                         }
                          Chart(result.points, id: \.hour) { point in
                             let date = timeline.date.addingTimeInterval(point.hour * 3600)
                             AreaMark(x: .value("时间", date), y: .value("相对浓度", point.level)).foregroundStyle(.teal.opacity(0.15))
                             LineMark(x: .value("时间", date), y: .value("相对浓度", point.level)).foregroundStyle(.teal).interpolationMethod(.linear)
-                            if let selectedCurveHour, abs(point.hour - selectedCurveHour) < 0.001 {
-                                RuleMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedCurveHour * 3600)))
+                            if let selectedPoint, abs(point.hour - selectedPoint.hour) < 0.0001 {
+                                RuleMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedPoint.hour * 3600)))
                                     .foregroundStyle(.secondary)
-                                PointMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedCurveHour * 3600)), y: .value("相对浓度", point.level))
+                                PointMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedPoint.hour * 3600)), y: .value("相对浓度", selectedPoint.level))
                                     .foregroundStyle(.orange)
                             }
                          }
-                        .chartXScale(domain: timeline.date.addingTimeInterval(-windowHours * 3600)...timeline.date.addingTimeInterval(windowHours * 3600))
+                        .chartXScale(domain: timeline.date.addingTimeInterval(bounds.start * 3600)...timeline.date.addingTimeInterval(bounds.end * 3600))
                         .chartXAxisLabel("时间（随当前时间滚动）")
                         .chartYAxisLabel("相对浓度（叠加值）")
                         .chartXSelection(value: Binding<Date?>(
@@ -703,17 +778,16 @@ struct ConcentrationView: View {
                             set: { date in
                                 guard let date else { selectedCurveHour = nil; return }
                                 let hour = date.timeIntervalSince(timeline.date) / 3600
-                                selectedCurveHour = (hour * 2).rounded() / 2
+                                selectedCurveHour = min(max((hour * 2).rounded() / 2, bounds.start), bounds.end)
                             }
                         ))
                         .frame(height: 260)
-                        if let selectedCurveHour,
-                           let selectedPoint = result.points.first(where: { abs($0.hour - selectedCurveHour) < 0.001 }) {
-                            let selectedDate = timeline.date.addingTimeInterval(selectedCurveHour * 3600)
+                        if let selectedPoint {
+                            let selectedDate = timeline.date.addingTimeInterval(selectedPoint.hour * 3600)
                             LabeledContent("所选时间", value: selectedDate.formatted(date: .abbreviated, time: .shortened))
                             LabeledContent("该点相对浓度", value: selectedPoint.level.formatted(.number.precision(.fractionLength(2))))
                         } else {
-                            Text("点击曲线查看浓度；读数按 0.5 小时取点。")
+                            Text("点击曲线查看浓度；支持自定义 1–720 小时范围。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
@@ -730,14 +804,28 @@ struct ConcentrationView: View {
         }
         .nativeGroupedListStyle()
         .navigationTitle("浓度曲线")
+        .onAppear {
+            customHoursText = String(Int(clampedHours))
+        }
         }
     }
 
+    private func applyCustomHours() {
+        let trimmed = customHoursText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Double(trimmed), parsed.isFinite else {
+            customHoursText = String(Int(clampedHours))
+            return
+        }
+        let clamped = min(max(parsed.rounded(), 1), 720)
+        windowHours = clamped
+        customHoursText = String(Int(clamped))
+        selectedCurveHour = nil
+    }
 }
 
 struct DrugLibraryView: View {
     @Environment(\.modelContext) private var modelContext
-    @State private var interactionCoordinator = DrugInteractionCoordinator()
+    @Environment(DrugInteractionCoordinator.self) private var interactionCoordinator
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     @State private var search = ""
     @State private var selectedDrug: Drug?
@@ -771,14 +859,14 @@ struct DrugLibraryView: View {
                 Button { showingImport = true } label: { Image(systemName: "square.and.arrow.down") }.help("导入药品 CSV 或工作簿")
             }
         }
-        .confirmationDialog("发送新药信息进行相互作用筛查？", isPresented: Binding(get: { interactionCoordinator.pendingDrug != nil }, set: { if !$0 { interactionCoordinator.pendingDrug = nil } }), titleVisibility: .visible) {
-            Button("发送并检查") { Task { await interactionCoordinator.confirm(modelContext) } }
-            Button("暂不检查", role: .cancel) { interactionCoordinator.pendingDrug = nil }
-        } message: {
-            if let drug = interactionCoordinator.pendingDrug { Text("将向 DeepSeek 发送当前常用药名称及“\(drug.displayName)”以检查潜在相互作用。") }
-        }
         .sheet(isPresented: $showingImport) { DrugImporterView { } }
-        .sheet(isPresented: $showingAdd) { AddDrugView { drug in interactionCoordinator.requestCheck(drug, context: modelContext) } }
+        .sheet(isPresented: $showingAdd) {
+            AddDrugView { drug in
+                let coordinator = interactionCoordinator
+                let context = modelContext
+                Task { await coordinator.autoCheck(drug, context: context) }
+            }
+        }
     }
 
     private func drugSubtitle(_ drug: Drug) -> String {
@@ -1196,9 +1284,6 @@ struct SyncSettingsView: View {
     @State private var remotePath = "Concenter/concenter-sync.json"
     @State private var webDAVAutoSyncEnabled = false
     @State private var webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: WebDAVAutoSyncSchedule.defaultTime)
-    @State private var remindersSyncEnabled = false
-    @State private var isSyncingCalendar = false
-    @State private var calendarSyncStatus: String?
     @State private var webDAVSaveStatus: String?
     @State private var deepSeekKey = ""
     @State private var aiStatus: String?
@@ -1232,7 +1317,7 @@ struct SyncSettingsView: View {
                 }
             }
             Section("药物安全") {
-                Toggle("添加药品时检查相互作用", isOn: Binding(
+                Toggle("自动分析药物相互作用", isOn: Binding(
                     get: { preference?.drugInteractionCheckEnabled ?? true },
                     set: { enabled in
                         let item = preference ?? LocalPreferences()
@@ -1242,21 +1327,8 @@ struct SyncSettingsView: View {
                         do { try modelContext.save() }
                         catch { self.error = error.localizedDescription }
                     }))
-                Text("启用后，添加药品时会询问是否将药名发送至 DeepSeek 检查。需先配置 API Key。")
+                Text("启用并配置 DeepSeek API Key 后，添加新药品或用药计划时将自动分析与当前常用药的潜在相互作用。不用于曲线分析。")
                     .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("Apple 日历") {
-                Toggle("同步到 Apple 日历", isOn: $remindersSyncEnabled)
-                    .onChange(of: remindersSyncEnabled) { _, enabled in
-                        guard didLoadPreferences else { return }
-                        Task { await updateAppleCalendarSync(enabled: enabled) }
-                    }
-                Button { Task { await syncAppleCalendar() } } label: {
-                    if isSyncingCalendar { ProgressView() } else { Label("立即同步日历", systemImage: "calendar.badge.clock") }
-                }.disabled(isSyncingCalendar || !remindersSyncEnabled)
-                if let calendarSyncStatus {
-                    Text(calendarSyncStatus).font(.caption).foregroundStyle(.secondary)
-                }
             }
             Section("WebDAV 跨设备同步") {
                 TextField("WebDAV 地址（https://…）", text: $webDAVURL)
@@ -1299,12 +1371,12 @@ struct SyncSettingsView: View {
                     Text(displayedStatus).font(.caption).foregroundStyle(syncCoordinator.lastError != nil ? .red : .secondary)
                 }
             }
-            Section("DeepSeek 用药分析") {
+            Section("DeepSeek 药物相互作用分析") {
                 SecureField("DeepSeek API Key", text: $deepSeekKey)
                     #if os(iOS) || os(visionOS)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     #endif
-                Text("模型：DeepSeek Flash（deepseek-flash）。API Key 保存在系统钥匙串；用药信息仅在你主动发起分析时发送到 DeepSeek。病例不会发送到 DeepSeek。AI 输出用于参考，不能替代医生或药师判断。")
+                Text("模型：DeepSeek Flash（deepseek-flash）。API Key 保存在系统钥匙串；仅用于自动分析药物相互作用，不分析浓度曲线，病例不会发送到 DeepSeek。AI 输出仅供参考，不能替代医生或药师判断。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 DeepSeek API Key") { saveDeepSeekKey() }
                 Button { Task { await testDeepSeek() } } label: {
@@ -1319,7 +1391,6 @@ struct SyncSettingsView: View {
         .task {
             didLoadPreferences = false
             settings.notificationsEnabled = preferences.first?.notificationsEnabled ?? true
-            remindersSyncEnabled = preferences.first?.remindersSyncEnabled ?? false
             webDAVURL = preferences.first?.webDAVURL ?? ""
             webDAVUsername = preferences.first?.webDAVUsername ?? ""
             remotePath = preferences.first?.webDAVRemotePath ?? "Concenter/concenter-sync.json"
@@ -1400,37 +1471,6 @@ struct SyncSettingsView: View {
     private func syncWebDAV() async {
         await syncCoordinator.syncManual(context: modelContext)
         error = nil
-    }
-
-    private func updateAppleCalendarSync(enabled: Bool) async {
-        let item = preference ?? LocalPreferences()
-        item.remindersSyncEnabled = enabled
-        item.updatedAt = .now
-        if preference == nil { modelContext.insert(item) }
-        do {
-            try modelContext.save()
-            if enabled {
-                await syncAppleCalendar()
-            } else {
-                calendarSyncStatus = try await AppleCalendarService.removeManagedEvents()
-                error = nil
-            }
-        } catch {
-            if enabled {
-                calendarSyncStatus = error.localizedDescription
-            } else {
-                self.error = "已关闭 Apple 日历同步，但移除旧事件失败：\(error.localizedDescription)"
-            }
-        }
-    }
-
-    private func syncAppleCalendar() async {
-        isSyncingCalendar = true; defer { isSyncingCalendar = false }
-        do {
-            let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-            calendarSyncStatus = try await AppleCalendarService.sync(schedules)
-            error = nil
-        } catch { calendarSyncStatus = error.localizedDescription }
     }
 }
 
