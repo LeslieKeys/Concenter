@@ -17,22 +17,25 @@ import SwiftData
     var halflifeHours: Double?
     var tmaxHours: Double?
     var instructionPDFURL: String?
+    var customCurveJSON: String? = nil
     var updatedAt: Date
     var deletedAt: Date? = nil
 
     init(id: Int = Int.random(in: 1...Int.max), name: String, tradeName: String? = nil, approvalNumber: String? = nil,
          companyCN: String? = nil, companyEN: String? = nil, mahCN: String? = nil, mahEN: String? = nil,
          dosageForm: String? = nil, specification: String? = nil, drugCode: String? = nil, drugCodeRemark: String? = nil,
-         halflifeHours: Double? = nil, tmaxHours: Double? = nil, instructionPDFURL: String? = nil, updatedAt: Date = .now) {
+         halflifeHours: Double? = nil, tmaxHours: Double? = nil, instructionPDFURL: String? = nil,
+         customCurveJSON: String? = nil, updatedAt: Date = .now) {
         self.id = id; self.name = name; self.tradeName = tradeName; self.approvalNumber = approvalNumber
         self.companyCN = companyCN; self.companyEN = companyEN; self.mahCN = mahCN; self.mahEN = mahEN
         self.dosageForm = dosageForm; self.specification = specification; self.drugCode = drugCode
         self.drugCodeRemark = drugCodeRemark; self.halflifeHours = halflifeHours; self.tmaxHours = tmaxHours
-        self.instructionPDFURL = instructionPDFURL
+        self.instructionPDFURL = instructionPDFURL; self.customCurveJSON = customCurveJSON
         self.updatedAt = updatedAt
     }
 
     var displayName: String { [name, tradeName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
+    var customCurve: CustomPKCurve? { CustomPKCurve.decode(from: customCurveJSON) }
 }
 
 @Model final class LocalSchedule {
@@ -199,6 +202,7 @@ enum DosageFormIcon {
     var halflifeHours: Double?
     var tmaxHours: Double?
     var instructionPDFURL: String?
+    var customCurveJSON: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, specification
@@ -214,26 +218,29 @@ enum DosageFormIcon {
         case halflifeHours = "halflife_hours"
         case tmaxHours = "tmax_hours"
         case instructionPDFURL = "instruction_pdf_url"
+        case customCurveJSON = "custom_curve_json"
     }
 
     var displayName: String { [name, tradeName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
+    var customCurve: CustomPKCurve? { CustomPKCurve.decode(from: customCurveJSON) }
+    var hasCurveModel: Bool { customCurve != nil || ((halflifeHours ?? 0) > 0 && (tmaxHours ?? 0) > 0) }
 
     init(local: LocalDrug) {
         id = local.id; name = local.name; tradeName = local.tradeName; approvalNumber = local.approvalNumber
         companyCN = local.companyCN; companyEN = local.companyEN; mahCN = local.mahCN; mahEN = local.mahEN
         dosageForm = local.dosageForm; specification = local.specification; drugCode = local.drugCode
         drugCodeRemark = local.drugCodeRemark; halflifeHours = local.halflifeHours; tmaxHours = local.tmaxHours
-        instructionPDFURL = local.instructionPDFURL
+        instructionPDFURL = local.instructionPDFURL; customCurveJSON = local.customCurveJSON
     }
 
     init(id: Int, name: String, tradeName: String? = nil, approvalNumber: String? = nil,
          companyCN: String? = nil, dosageForm: String? = nil, specification: String? = nil,
-         halflifeHours: Double? = nil, tmaxHours: Double? = nil) {
+         halflifeHours: Double? = nil, tmaxHours: Double? = nil, customCurveJSON: String? = nil) {
         self.id = id; self.name = name; self.tradeName = tradeName; self.approvalNumber = approvalNumber
         self.companyCN = companyCN; self.dosageForm = dosageForm; self.specification = specification
         self.halflifeHours = halflifeHours; self.tmaxHours = tmaxHours
         self.companyEN = nil; self.mahCN = nil; self.mahEN = nil; self.drugCode = nil
-        self.drugCodeRemark = nil; self.instructionPDFURL = nil
+        self.drugCodeRemark = nil; self.instructionPDFURL = nil; self.customCurveJSON = customCurveJSON
     }
 }
 

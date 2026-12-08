@@ -2,6 +2,7 @@ import Foundation
 import SwiftData
 import UniformTypeIdentifiers
 import Compression
+import PDFKit
 
 enum APIError: LocalizedError {
     case server(String)
@@ -384,7 +385,7 @@ enum CaseCSVImporter {
 }
 
 struct DeepSeekService {
-    static func request(prompt: String, apiKey: String) async throws -> String {
+    static func request(prompt: String, apiKey: String, maxTokens: Int = 1200) async throws -> String {
         guard let url = URL(string: "https://api.deepseek.com/chat/completions"), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw APIError.server("请先填写 DeepSeek API Key")
         }
@@ -393,7 +394,12 @@ struct DeepSeekService {
         request.timeoutInterval = 60
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": "deepseek-flash", "messages": [["role": "user", "content": prompt]], "stream": false, "max_tokens": 1200])
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": "deepseek-flash",
+            "messages": [["role": "user", "content": prompt]],
+            "stream": false,
+            "max_tokens": maxTokens
+        ])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw APIError.server("DeepSeek 未返回有效响应") }
         guard (200..<300).contains(response.statusCode) else {
@@ -405,6 +411,136 @@ struct DeepSeekService {
         let message = choices?.first?["message"] as? [String: Any]
         guard let content = message?["content"] as? String else { throw APIError.server("DeepSeek 响应格式不正确") }
         return content
+    }
+
+    static func generatePKCurve(drugName: String, pkText: String, apiKey: String) async throws -> CustomPKCurve {
+        let trimmedText = pkText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else {
+            throw APIError.server("请先输入或提取药物说明书中的药代动力学内容")
+        }
+        let clippedText = String(trimmedText.prefix(6000))
+        let prompt = """
+        你是一名临床药代动力学建模助手。请根据下面提供的药品说明书「药代动力学」文本，为该药品单次常规给药后的相对血药浓度-时间曲线生成一组平滑、合理的采样点。
+
+        要求：
+        1. 只返回严格合法的 JSON 对象，不要包含任何额外的解释文字或 Markdown 标记。
+        2. JSON 结构如下：
+        {
+          "summary": "简短中文总结该药的吸收、释药与消除特征（如速释、双相缓释、肠溶延迟吸收、达峰与半衰期等，不超过 80 字）",
+          "estimated_tmax_hours": 1.5,
+          "estimated_halflife_hours": 6.0,
+          "points": [
+            {"hour": 0, "level": 0},
+            {"hour": 0.5, "level": 45},
+            {"hour": 1.5, "level": 100}
+          ]
+        }
+        3. points 数组中包含 16 到 36 个按 hour 严格递增的采样点，从 hour = 0 开始，一直覆盖到相对浓度衰减至接近 0（通常覆盖 3~5 个半衰期或 24~72 小时，长半衰期药物可适当延长）。
+        4. level 为 0 到 100 之间的相对浓度，其中最高峰值为 100，不能出现负数。
+        5. 务必体现说明书中提到的特殊释药特征（如双峰、缓释平台期、肠溶延迟起效、双室分布相与消除相等）；若某项参数说明书未明确给出，可根据同剂型常规药代特征做保守估算并在 summary 中简要说明。
+
+        药品名称：\(drugName)
+        说明书药代动力学原文：
+        \(clippedText)
+        """
+
+        let raw = try await request(prompt: prompt, apiKey: apiKey, maxTokens: 2000)
+        return try parsePKCurveResponse(raw, sourceExcerpt: clippedText)
+    }
+
+    static func parsePKCurveResponse(_ raw: String, sourceExcerpt: String) throws -> CustomPKCurve {
+        let jsonString = extractJSONObject(from: raw)
+        guard let data = jsonString.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw APIError.server("DeepSeek 返回的数据不是有效 JSON，请重试。")
+        }
+        guard let rawPoints = object["points"] as? [[String: Any]], rawPoints.count >= 3 else {
+            throw APIError.server("DeepSeek 未返回足够的曲线采样点，请补充更完整的药代动力学文本后重试。")
+        }
+
+        func doubleValue(_ any: Any?) -> Double? {
+            if let d = any as? Double { return d }
+            if let i = any as? Int { return Double(i) }
+            if let s = any as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return nil
+        }
+
+        let points: [CustomPKCurvePoint] = rawPoints.compactMap { item in
+            guard let hour = doubleValue(item["hour"]),
+                  let level = doubleValue(item["level"]),
+                  hour.isFinite, level.isFinite, hour >= 0, level >= 0 else { return nil }
+            return CustomPKCurvePoint(hour: hour, level: level)
+        }
+
+        let summary = (object["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tmax = doubleValue(object["estimated_tmax_hours"])
+        let halflife = doubleValue(object["estimated_halflife_hours"])
+
+        let candidate = CustomPKCurve(
+            points: points,
+            summary: summary,
+            sourceExcerpt: sourceExcerpt,
+            estimatedTmaxHours: tmax,
+            estimatedHalflifeHours: halflife,
+            generatedAt: .now
+        )
+        guard let normalized = candidate.normalized(), normalized.points.count >= 3 else {
+            throw APIError.server("生成的曲线采样点无效，请检查药代动力学内容后重试。")
+        }
+        return normalized
+    }
+
+    private static func extractJSONObject(from text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end {
+            return String(trimmed[start...end])
+        }
+        return trimmed
+    }
+}
+
+enum InstructionPDFExtractor {
+    static func extractPharmacokinetics(fromPath path: String) -> (text: String, matchedSection: Bool)? {
+        let url = URL(fileURLWithPath: path)
+        guard let document = PDFDocument(url: url) else { return nil }
+        var pages: [String] = []
+        for index in 0..<document.pageCount {
+            if let pageText = document.page(at: index)?.string, !pageText.isEmpty {
+                pages.append(pageText)
+            }
+        }
+        let fullText = pages.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fullText.isEmpty else { return nil }
+
+        let startPatterns = [
+            #"【\s*药代动力学\s*】"#,
+            #"【\s*药物代谢动力学\s*】"#,
+            #"(?m)^\s*(?:\d+[\.、]\s*)?药代动力学\s*[:：]?"#,
+            #"(?m)^\s*(?:\d+[\.、]\s*)?药物代谢动力学\s*[:：]?"#,
+            #"(?i)pharmacokinetics\s*[:：]?"#
+        ]
+        let endPattern = #"【\s*(?:贮藏|储藏|包装|有效期|执行标准|批准文号|临床试验|药理毒理|不良反应|禁忌|注意事项|药物相互作用|用法用量|规格|性状|生产企业|上市许可持有人|孕妇及哺乳期妇女用药|儿童用药|老年用药|药物过量|核准日期|修改日期)\s*】"#
+
+        for pattern in startPatterns {
+            guard let startRegex = try? NSRegularExpression(pattern: pattern),
+                  let startMatch = startRegex.firstMatch(in: fullText, range: NSRange(fullText.startIndex..., in: fullText)),
+                  let startRange = Range(startMatch.range, in: fullText) else { continue }
+            let afterStart = fullText[startRange.lowerBound...]
+            let searchStart = startRange.upperBound
+            var endBound = fullText.endIndex
+            if let endRegex = try? NSRegularExpression(pattern: endPattern) {
+                let nsSearchRange = NSRange(searchStart..<fullText.endIndex, in: fullText)
+                if let endMatch = endRegex.firstMatch(in: fullText, range: nsSearchRange),
+                   let endRange = Range(endMatch.range, in: fullText) {
+                    endBound = endRange.lowerBound
+                }
+            }
+            let section = String(fullText[afterStart.startIndex..<endBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if section.count >= 20 {
+                return (String(section.prefix(6000)), true)
+            }
+        }
+        return (String(fullText.prefix(4000)), false)
     }
 }
 

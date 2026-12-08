@@ -940,6 +940,7 @@ struct ConcentrationView: View {
     @State private var selectedCurveHour: Double?
     @State private var scrollPosition: Date = Date.now.addingTimeInterval(-12 * 3600)
     @State private var didInitializeScroll = false
+    @State private var showingCustomCurveEditor = false
     @State private var error: String?
 
     private let scrollableHalfSpanHours: Double = 168
@@ -948,14 +949,18 @@ struct ConcentrationView: View {
         (-scrollableHalfSpanHours, scrollableHalfSpanHours)
     }
 
-    private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
+    private var allActiveDrugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)) }
+    private var drugs: [Drug] { allActiveDrugs.filter(\.hasCurveModel) }
     private var selectedDrug: Drug? { drugs.first { $0.id == selectedDrugID } ?? drugs.first }
 
     private func curve(at now: Date) -> (points: [(hour: Double, level: Double)], count: Int, warning: String?) {
-        guard let drug = selectedDrug,
-              let halfLife = drug.halflifeHours, halfLife > 0,
-              let tmax = drug.tmaxHours, tmax > 0,
-              halfLife.isFinite, tmax.isFinite else { return ([], 0, nil) }
+        guard let drug = selectedDrug else { return ([], 0, nil) }
+        let customCurve = drug.customCurve
+        if customCurve == nil {
+            guard let halfLife = drug.halflifeHours, halfLife > 0,
+                  let tmax = drug.tmaxHours, tmax > 0,
+                  halfLife.isFinite, tmax.isFinite else { return ([], 0, nil) }
+        }
         let scheduleByID = Dictionary(schedules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let matching = intakeLogs.filter { log in
             log.status == "taken" && (log.drugID ?? scheduleByID[log.scheduleID]?.drugID) == drug.id
@@ -968,9 +973,15 @@ struct ConcentrationView: View {
             return (log.date, amount)
         }
         let bounds = scrollableBounds
-        let result = ConcentrationModel.curve(doses: doses.map {
+        let modelDoses = doses.map {
             ConcentrationModel.Dose(hour: $0.date.timeIntervalSince(now) / 3600, amount: $0.amount)
-        }, halfLife: halfLife, tmax: tmax, startHour: bounds.start, endHour: bounds.end)
+        }
+        let result: ConcentrationModel.Curve
+        if let customCurve {
+            result = ConcentrationModel.curve(doses: modelDoses, customCurve: customCurve, startHour: bounds.start, endHour: bounds.end)
+        } else {
+            result = ConcentrationModel.curve(doses: modelDoses, halfLife: drug.halflifeHours ?? 0, tmax: drug.tmaxHours ?? 0, startHour: bounds.start, endHour: bounds.end)
+        }
         guard !result.incompatibleUnits else {
             return ([], 0, "服药记录的剂量单位无法统一，请核对质量、体积或片数单位。")
         }
@@ -994,7 +1005,7 @@ struct ConcentrationView: View {
         let halfText = (clampedHours / 2).formatted(.number.precision(.fractionLength(0...1)))
         List {
             Section("药代动力学模拟") {
-                if drugs.isEmpty { ContentUnavailableView("暂无曲线数据", systemImage: "chart.xyaxis.line", description: Text("药品需要同时包含达峰时间与半衰期")) }
+                if drugs.isEmpty { ContentUnavailableView("暂无曲线数据", systemImage: "chart.xyaxis.line", description: Text("药品需要填写达峰时间与半衰期，或在药品详情中通过 DeepSeek 定制曲线")) }
                 else {
                     Picker("药品", selection: Binding(get: { selectedDrug?.id }, set: { selectedDrugID = $0 })) {
                         ForEach(drugs) { drug in Text(drug.displayName).tag(Optional(drug.id)) }
@@ -1112,12 +1123,36 @@ struct ConcentrationView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
-                        LabeledContent("达峰时间", value: "\((selectedDrug?.tmaxHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
-                        LabeledContent("半衰期", value: "\((selectedDrug?.halflifeHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
+                        if let custom = selectedDrug?.customCurve {
+                            LabeledContent("曲线模型", value: "DeepSeek 定制曲线（\(custom.points.count) 点）")
+                            if let summary = custom.summary, !summary.isEmpty {
+                                Text(summary).font(.caption).foregroundStyle(.secondary)
+                            }
+                            if let tmax = custom.estimatedTmaxHours ?? selectedDrug?.tmaxHours {
+                                LabeledContent("参考达峰时间", value: "\(tmax.formatted(.number.precision(.significantDigits(2)))) 小时")
+                            }
+                            if let hl = custom.estimatedHalflifeHours ?? selectedDrug?.halflifeHours {
+                                LabeledContent("参考半衰期", value: "\(hl.formatted(.number.precision(.significantDigits(2)))) 小时")
+                            }
+                        } else {
+                            LabeledContent("曲线模型", value: "标准单室模型")
+                            LabeledContent("达峰时间", value: "\((selectedDrug?.tmaxHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
+                            LabeledContent("半衰期", value: "\((selectedDrug?.halflifeHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
+                        }
+                        if selectedDrug != nil {
+                            Button("定制药物曲线（DeepSeek）", systemImage: "waveform.path.ecg") {
+                                showingCustomCurveEditor = true
+                            }
+                        }
                           Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；支持左右滑动查看前后 7 天。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
                               .font(.caption).foregroundStyle(.secondary)
                      } else {
-                         ContentUnavailableView("暂无可绘制服药记录", systemImage: "chart.xyaxis.line", description: Text(result.warning ?? "选择有达峰时间、半衰期且已有服药打卡的药品。剂量需可解析，例如 1 片或 10 mg。"))
+                         ContentUnavailableView("暂无可绘制服药记录", systemImage: "chart.xyaxis.line", description: Text(result.warning ?? "选择有达峰时间、半衰期或定制曲线且已有服药打卡的药品。剂量需可解析，例如 1 片或 10 mg。"))
+                         if selectedDrug != nil {
+                             Button("定制药物曲线（DeepSeek）", systemImage: "waveform.path.ecg") {
+                                 showingCustomCurveEditor = true
+                             }
+                         }
                      }
                 }
             }
@@ -1125,6 +1160,11 @@ struct ConcentrationView: View {
         }
         .nativeGroupedListStyle()
         .navigationTitle("浓度曲线")
+        .sheet(isPresented: $showingCustomCurveEditor) {
+            if let drug = selectedDrug {
+                CustomCurveEditorView(drug: drug) { _ in }
+            }
+        }
         .onAppear {
             windowHours = clampedHours
             if !didInitializeScroll {
@@ -1226,6 +1266,7 @@ struct DrugDetailView: View {
     @State var drug: Drug
     var onChange: () -> Void
     @State private var showingEditor = false
+    @State private var showingCustomCurve = false
     @State private var showingPDFPicker = false
     @State private var showingDeleteConfirmation = false
     @State private var error: String?
@@ -1244,10 +1285,12 @@ struct DrugDetailView: View {
                     detail("溯源编码", drug.drugCode)
                     detail("达峰时间", drug.tmaxHours.map { "\($0) 小时" })
                     detail("半衰期", drug.halflifeHours.map { "\($0) 小时" })
+                    detail("曲线模型", drug.customCurve != nil ? "DeepSeek 定制曲线" : "标准单室模型")
                     detail("说明书", drug.instructionPDFURL == nil ? "未上传" : "已上传")
                 }
                 Section {
                     Button("编辑药品", systemImage: "pencil") { showingEditor = true }
+                    Button("定制药物曲线（DeepSeek）", systemImage: "waveform.path.ecg") { showingCustomCurve = true }
                     Button("导入说明书 PDF", systemImage: "doc.badge.plus") { showingPDFPicker = true }
                         .disabled(isUploading)
                     Button("删除药品", systemImage: "trash", role: .destructive) { showingDeleteConfirmation = true }
@@ -1256,6 +1299,12 @@ struct DrugDetailView: View {
             }
             .navigationTitle("药品详情")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+        .sheet(isPresented: $showingCustomCurve) {
+            CustomCurveEditorView(drug: drug) { updated in
+                drug = updated
+                onChange()
+            }
         }
         .navigationDestination(isPresented: $showingEditor) { DrugEditorView(drug: drug) { updated in
             drug = updated
@@ -1381,6 +1430,243 @@ struct DrugEditorView: View {
     private func save() async {
         onSave(drug)
         dismiss()
+    }
+}
+
+struct CustomCurveEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    let drug: Drug
+    var onSave: (Drug) -> Void
+
+    @State private var pkText: String
+    @State private var generatedCurve: CustomPKCurve?
+    @State private var isGenerating = false
+    @State private var showingPDFImporter = false
+    @State private var statusMessage: String?
+    @State private var error: String?
+
+    init(drug: Drug, onSave: @escaping (Drug) -> Void) {
+        self.drug = drug
+        self.onSave = onSave
+        let existing = drug.customCurve
+        _pkText = State(initialValue: existing?.sourceExcerpt ?? "")
+        _generatedCurve = State(initialValue: existing)
+    }
+
+    private var previewSamples: [(hour: Double, level: Double)] {
+        guard let curve = generatedCurve?.normalized() else { return [] }
+        let maxHour = max(curve.durationHours, 1)
+        let steps = 120
+        return (0...steps).map { idx in
+            let h = maxHour * Double(idx) / Double(steps)
+            return (hour: h, level: curve.evaluate(at: h))
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("药品", value: drug.displayName)
+                    if let form = drug.dosageForm, !form.isEmpty {
+                        LabeledContent("剂型", value: form)
+                    }
+                }
+
+                Section {
+                    TextEditor(text: $pkText)
+                        .frame(minHeight: 140)
+                    HStack(spacing: 12) {
+                        if let pdfPath = drug.instructionPDFURL, FileManager.default.fileExists(atPath: pdfPath) {
+                            Button("从已上传说明书提取", systemImage: "doc.text.magnifyingglass") {
+                                extractFromPDF(path: pdfPath)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        Button("选择说明书 PDF", systemImage: "doc.badge.plus") {
+                            showingPDFImporter = true
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .font(.caption)
+
+                    Button {
+                        Task { await generateCurve() }
+                    } label: {
+                        HStack {
+                            if isGenerating {
+                                ProgressView().controlSize(.small)
+                                Text("正在使用 DeepSeek 生成曲线…")
+                            } else {
+                                Label("发送给 DeepSeek 生成曲线", systemImage: "sparkles")
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isGenerating || pkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text("说明书「药代动力学」文本")
+                } footer: {
+                    Text("粘贴或从说明书 PDF 提取【药代动力学】段落后，发送给 DeepSeek 生成单次给药的相对浓度-时间曲线（如双相缓释、肠溶延迟起效等）。需先在「设置」中配置 DeepSeek API Key。")
+                }
+
+                if let statusMessage {
+                    Section {
+                        Text(statusMessage).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if let error {
+                    Section {
+                        Text(error).foregroundStyle(.red)
+                    }
+                }
+
+                if let curve = generatedCurve {
+                    Section("单次给药曲线预览") {
+                        Chart {
+                            ForEach(Array(previewSamples.enumerated()), id: \.offset) { _, pt in
+                                AreaMark(x: .value("时间（小时）", pt.hour), y: .value("相对浓度", pt.level))
+                                    .foregroundStyle(.teal.opacity(0.16))
+                                LineMark(x: .value("时间（小时）", pt.hour), y: .value("相对浓度", pt.level))
+                                    .foregroundStyle(.teal)
+                                    .interpolationMethod(.linear)
+                            }
+                            ForEach(Array(curve.points.enumerated()), id: \.offset) { _, pt in
+                                PointMark(x: .value("时间（小时）", pt.hour), y: .value("相对浓度", pt.level))
+                                    .foregroundStyle(.teal.opacity(0.65))
+                                    .symbolSize(16)
+                            }
+                        }
+                        .chartXAxisLabel("给药后时间（小时）")
+                        .chartYAxisLabel("相对浓度（%）")
+                        .frame(height: 210)
+
+                        if let summary = curve.summary, !summary.isEmpty {
+                            Text(summary).font(.footnote)
+                        }
+                        LabeledContent("采样点数", value: "\(curve.points.count) 个（0 ~ \(curve.durationHours.formatted(.number.precision(.fractionLength(0...1)))) 小时）")
+                        if let tmax = curve.estimatedTmaxHours {
+                            LabeledContent("估算达峰时间", value: "\(tmax.formatted(.number.precision(.significantDigits(2)))) 小时")
+                        }
+                        if let hl = curve.estimatedHalflifeHours {
+                            LabeledContent("估算半衰期", value: "\(hl.formatted(.number.precision(.significantDigits(2)))) 小时")
+                        }
+                        Text("此定制曲线由 DeepSeek 依据说明书文本估算生成，仅用于可视化参考，不构成临床剂量建议。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if drug.customCurve != nil {
+                    Section {
+                        Button("清除定制曲线（恢复标准单室模型）", role: .destructive) {
+                            clearCustomCurve()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("定制药物曲线")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { saveCustomCurve() }
+                        .disabled(generatedCurve == nil || isGenerating)
+                }
+            }
+            .fileImporter(isPresented: $showingPDFImporter, allowedContentTypes: [.pdf], allowsMultipleSelection: false) { result in
+                do {
+                    guard let url = try result.get().first else { return }
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    extractFromPDF(path: url.path)
+                } catch {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func extractFromPDF(path: String) {
+        error = nil
+        if let extracted = InstructionPDFExtractor.extractPharmacokinetics(fromPath: path) {
+            pkText = extracted.text
+            statusMessage = extracted.matchedSection
+                ? "已自动提取说明书【药代动力学】段落，可核对编辑后生成曲线。"
+                : "未定位到【药代动力学】标题，已提取说明书前段文本，请裁剪保留药代动力学相关内容。"
+        } else {
+            error = "未能从 PDF 提取文字（可能是扫描图片型 PDF，请手动复制粘贴药代动力学段落）。"
+        }
+    }
+
+    private func generateCurve() async {
+        error = nil
+        statusMessage = nil
+        let apiKey = CredentialVault.load(account: "deepseek-api-key").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            error = "尚未配置 DeepSeek API Key，请先在「设置」中填写。"
+            return
+        }
+        isGenerating = true
+        defer { isGenerating = false }
+        do {
+            let curve = try await DeepSeekService.generatePKCurve(
+                drugName: drug.displayName,
+                pkText: pkText,
+                apiKey: apiKey
+            )
+            generatedCurve = curve
+            statusMessage = "已生成定制曲线，请确认下方预览后点击右上角「保存」。"
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func saveCustomCurve() {
+        guard let curve = generatedCurve, let json = curve.encodedJSON() else {
+            error = "曲线数据无效，请重新生成。"
+            return
+        }
+        do {
+            guard let local = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == drug.id }) else {
+                error = "药品已不存在"
+                return
+            }
+            local.customCurveJSON = json
+            if local.tmaxHours == nil, let tmax = curve.estimatedTmaxHours {
+                local.tmaxHours = tmax
+            }
+            if local.halflifeHours == nil, let hl = curve.estimatedHalflifeHours {
+                local.halflifeHours = hl
+            }
+            local.updatedAt = .now
+            try modelContext.save()
+            onSave(Drug(local: local))
+            dismiss()
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func clearCustomCurve() {
+        do {
+            guard let local = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == drug.id }) else {
+                error = "药品已不存在"
+                return
+            }
+            local.customCurveJSON = nil
+            local.updatedAt = .now
+            try modelContext.save()
+            onSave(Drug(local: local))
+            dismiss()
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
     }
 }
 
