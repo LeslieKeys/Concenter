@@ -1285,6 +1285,7 @@ struct SyncSettingsView: View {
     @State private var webDAVAutoSyncEnabled = false
     @State private var webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: WebDAVAutoSyncSchedule.defaultTime)
     @State private var webDAVSaveStatus: String?
+    @State private var showingOverwriteConfirmation = false
     @State private var deepSeekKey = ""
     @State private var aiStatus: String?
     @State private var isTestingAI = false
@@ -1364,6 +1365,14 @@ struct SyncSettingsView: View {
                 Button { Task { await syncWebDAV() } } label: {
                     if syncCoordinator.isSyncing { ProgressView() } else { Label("立即同步到 WebDAV", systemImage: "arrow.triangle.2.circlepath") }
                 }.disabled(syncCoordinator.isSyncing || webDAVURL.isEmpty || remotePath.isEmpty)
+                Button { Task { await pullWebDAV(mode: .merge) } } label: {
+                    Label("从 WebDAV 读取（合并到本机）", systemImage: "arrow.down.circle")
+                }.disabled(syncCoordinator.isSyncing || !hasSavedWebDAVConfig)
+                Button(role: .destructive) { showingOverwriteConfirmation = true } label: {
+                    Label("从 WebDAV 覆盖恢复本机", systemImage: "arrow.down.doc")
+                }.disabled(syncCoordinator.isSyncing || !hasSavedWebDAVConfig)
+                Text("“从 WebDAV 读取”仅下载远端数据，不会上传或改写远端文件；覆盖恢复会保留本机就诊病例。")
+                    .font(.caption).foregroundStyle(.secondary)
                 if let last = preference?.lastSyncedAt {
                     LabeledContent("上次 WebDAV 同步", value: last.formatted(date: .abbreviated, time: .shortened))
                 }
@@ -1388,6 +1397,14 @@ struct SyncSettingsView: View {
         }
         .nativeGroupedListStyle()
         .navigationTitle("通知与同步")
+        .confirmationDialog("从 WebDAV 覆盖恢复本机数据？", isPresented: $showingOverwriteConfirmation, titleVisibility: .visible) {
+            Button("确认覆盖恢复", role: .destructive) {
+                Task { await pullWebDAV(mode: .overwriteLocal) }
+            }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("将使用 WebDAV 远端备份覆盖本机的药品、用药计划、服药打卡及说明书 PDF；本机就诊病例与 WebDAV 远端文件不会被修改。")
+        }
         .task {
             didLoadPreferences = false
             settings.notificationsEnabled = preferences.first?.notificationsEnabled ?? true
@@ -1470,7 +1487,22 @@ struct SyncSettingsView: View {
 
     private func syncWebDAV() async {
         await syncCoordinator.syncManual(context: modelContext)
+        refreshNotificationsToggleFromStore()
         error = nil
+    }
+
+    private func pullWebDAV(mode: WebDAVReadMode) async {
+        await syncCoordinator.pullFromWebDAV(context: modelContext, mode: mode)
+        refreshNotificationsToggleFromStore()
+        error = nil
+    }
+
+    private func refreshNotificationsToggleFromStore() {
+        let updated = preferences.first?.notificationsEnabled ?? true
+        guard settings.notificationsEnabled != updated else { return }
+        didLoadPreferences = false
+        settings.notificationsEnabled = updated
+        didLoadPreferences = true
     }
 }
 

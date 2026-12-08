@@ -46,13 +46,74 @@ struct SyncPackage: Codable {
     var pdfs: [String: String]
 }
 
+enum WebDAVReadMode: Sendable {
+    case merge
+    case overwriteLocal
+}
+
+struct WebDAVRemoteSummary: Sendable {
+    let exportedAt: Date
+    let activeDrugCount: Int
+    let activeScheduleCount: Int
+    let takenLogCount: Int
+    let pdfCount: Int
+    let mode: WebDAVReadMode
+
+    var statusText: String {
+        let time = exportedAt.formatted(date: .abbreviated, time: .shortened)
+        let action = mode == .merge ? "已从 WebDAV 合并读取" : "已从 WebDAV 覆盖恢复"
+        return "\(action)（远端时间：\(time) · 药品 \(activeDrugCount) 种 · 计划 \(activeScheduleCount) 条 · 打卡 \(takenLogCount) 次）"
+    }
+}
+
 enum WebDAVSyncService {
-    static func synchronize(context: ModelContext, config: WebDAVConfig) async throws -> String {
-        guard let base = URL(string: config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-              base.scheme?.lowercased() == "https", base.host != nil else {
-            throw SyncError.message("请填写有效的 HTTPS WebDAV 地址；为保护账号密码，不支持明文 HTTP")
+    static func fetchRemote(config: WebDAVConfig) async throws -> SyncPackage {
+        let (_, endpoint) = try validatedEndpoint(config: config)
+        do {
+            let data = try await request(url: endpoint, method: "GET", username: config.username, password: config.password)
+            let remote = try JSONDecoder.sync.decode(SyncPackage.self, from: data)
+            guard (1...2).contains(remote.formatVersion) else {
+                throw SyncError.message("WebDAV 上的数据版本不兼容")
+            }
+            return remote
+        } catch let error as SyncError {
+            if case .notFound = error {
+                throw SyncError.message("WebDAV 远端路径不存在数据文件，请检查远程文件路径或先在源设备同步一次。")
+            }
+            throw error
         }
-        let endpoint = try resourceURL(base: base, path: config.remotePath)
+    }
+
+    static func pull(context: ModelContext, config: WebDAVConfig, mode: WebDAVReadMode = .merge) async throws -> WebDAVRemoteSummary {
+        let remote = try await fetchRemote(config: config)
+        switch mode {
+        case .merge:
+            let local = try await makePackage(context: context)
+            let merged = try merge(local: local, remote: remote)
+            do { try await apply(merged, context: context) }
+            catch {
+                context.rollback()
+                throw error
+            }
+        case .overwriteLocal:
+            do { try await replaceLocal(with: remote, context: context) }
+            catch {
+                context.rollback()
+                throw error
+            }
+        }
+        return WebDAVRemoteSummary(
+            exportedAt: remote.exportedAt,
+            activeDrugCount: remote.drugs.filter { $0.deletedAt == nil }.count,
+            activeScheduleCount: remote.schedules.filter { $0.deletedAt == nil && !$0.isArchived }.count,
+            takenLogCount: remote.logs.filter { $0.status == LocalIntakeLog.statusTaken }.count,
+            pdfCount: remote.pdfs.count,
+            mode: mode
+        )
+    }
+
+    static func synchronize(context: ModelContext, config: WebDAVConfig) async throws -> String {
+        let (base, endpoint) = try validatedEndpoint(config: config)
 
         let local = try await makePackage(context: context)
         let remote: SyncPackage?
@@ -85,6 +146,15 @@ enum WebDAVSyncService {
             throw error
         }
         return merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private static func validatedEndpoint(config: WebDAVConfig) throws -> (base: URL, endpoint: URL) {
+        guard let base = URL(string: config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              base.scheme?.lowercased() == "https", base.host != nil else {
+            throw SyncError.message("请填写有效的 HTTPS WebDAV 地址；为保护账号密码，不支持明文 HTTP")
+        }
+        let endpoint = try resourceURL(base: base, path: config.remotePath)
+        return (base, endpoint)
     }
 
     private static func makePackage(context: ModelContext) async throws -> SyncPackage {
@@ -259,6 +329,134 @@ enum WebDAVSyncService {
             throw error
         }
         for path in Set(filesToDelete) { try? FileManager.default.removeItem(atPath: path) }
+        try? await ReminderService.refresh(context: context)
+    }
+
+    private static func replaceLocal(with package: SyncPackage, context: ModelContext) async throws {
+        var filesToDelete: [String] = []
+        var filesCreated: [String] = []
+        let pdfDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DrugInstructions", isDirectory: true)
+
+        let currentDrugs = try context.fetch(FetchDescriptor<LocalDrug>())
+        let remoteDrugIDs = Set(package.drugs.map(\.id))
+        for existing in currentDrugs where !remoteDrugIDs.contains(existing.id) {
+            if let path = existing.instructionPDFURL { filesToDelete.append(path) }
+            context.delete(existing)
+        }
+        for item in package.drugs {
+            let existing = currentDrugs.first { $0.id == item.id }
+            let pdfPath: String?
+            if item.deletedAt == nil,
+               let filename = item.pdfFilename,
+               let encoded = package.pdfs[filename],
+               let data = Data(base64Encoded: encoded) {
+                try FileManager.default.createDirectory(at: pdfDirectory, withIntermediateDirectories: true)
+                let leaf = URL(fileURLWithPath: filename).lastPathComponent
+                let url = pdfDirectory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
+                try data.write(to: url, options: .atomic)
+                filesCreated.append(url.path)
+                pdfPath = url.path
+            } else {
+                pdfPath = nil
+            }
+            if let drug = existing {
+                if let oldPath = drug.instructionPDFURL, oldPath != pdfPath { filesToDelete.append(oldPath) }
+                drug.name = item.name; drug.tradeName = item.tradeName; drug.approvalNumber = item.approvalNumber
+                drug.companyCN = item.companyCN; drug.companyEN = item.companyEN; drug.mahCN = item.mahCN
+                drug.mahEN = item.mahEN; drug.dosageForm = item.dosageForm; drug.specification = item.specification
+                drug.drugCode = item.drugCode; drug.drugCodeRemark = item.drugCodeRemark
+                drug.halflifeHours = item.halflifeHours; drug.tmaxHours = item.tmaxHours
+                drug.instructionPDFURL = pdfPath; drug.updatedAt = item.updatedAt; drug.deletedAt = item.deletedAt
+            } else {
+                let drug = LocalDrug(
+                    id: item.id, name: item.name, tradeName: item.tradeName, approvalNumber: item.approvalNumber,
+                    companyCN: item.companyCN, companyEN: item.companyEN, mahCN: item.mahCN, mahEN: item.mahEN,
+                    dosageForm: item.dosageForm, specification: item.specification, drugCode: item.drugCode,
+                    drugCodeRemark: item.drugCodeRemark, halflifeHours: item.halflifeHours, tmaxHours: item.tmaxHours,
+                    instructionPDFURL: pdfPath, updatedAt: item.updatedAt
+                )
+                drug.deletedAt = item.deletedAt
+                context.insert(drug)
+            }
+        }
+
+        let currentSchedules = try context.fetch(FetchDescriptor<LocalSchedule>())
+        let remoteScheduleIDs = Set(package.schedules.map(\.id))
+        for existing in currentSchedules where !remoteScheduleIDs.contains(existing.id) {
+            context.delete(existing)
+        }
+        for item in package.schedules {
+            if let current = currentSchedules.first(where: { $0.id == item.id }) {
+                current.drugID = item.drugID; current.drugName = item.drugName; current.specification = item.specification
+                current.dosage = item.dosage; current.reminderTime = item.reminderTime; current.weekdays = item.weekdays
+                current.icon = item.icon; current.isArchived = item.isArchived; current.notificationEnabled = item.notificationEnabled
+                current.startDate = item.startDate; current.endDate = item.endDate; current.updatedAt = item.updatedAt
+                current.deletedAt = item.deletedAt
+            } else {
+                let schedule = LocalSchedule(
+                    id: item.id, drugID: item.drugID, drugName: item.drugName, specification: item.specification,
+                    dosage: item.dosage, reminderTime: item.reminderTime, weekdays: item.weekdays, icon: item.icon,
+                    isArchived: item.isArchived, notificationEnabled: item.notificationEnabled,
+                    startDate: item.startDate, endDate: item.endDate, updatedAt: item.updatedAt
+                )
+                schedule.deletedAt = item.deletedAt
+                context.insert(schedule)
+            }
+        }
+
+        let currentLogs = try context.fetch(FetchDescriptor<LocalIntakeLog>())
+        let remoteLogIDs = Set(package.logs.map(\.id))
+        for existing in currentLogs where !remoteLogIDs.contains(existing.id) {
+            context.delete(existing)
+        }
+        let schedulesByID = Dictionary(
+            (try context.fetch(FetchDescriptor<LocalSchedule>())).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for item in package.logs {
+            let log: LocalIntakeLog
+            if let existing = currentLogs.first(where: { $0.id == item.id }) {
+                log = existing
+                log.scheduleID = item.scheduleID; log.actualTime = item.actualTime
+                log.status = item.status; log.updatedAt = item.updatedAt
+            } else {
+                log = LocalIntakeLog(
+                    id: item.id, scheduleID: item.scheduleID, actualTime: item.actualTime,
+                    status: item.status, updatedAt: item.updatedAt
+                )
+                context.insert(log)
+            }
+            log.drugID = item.drugID
+            log.dosage = item.dosage
+            log.snapshotInferred = item.snapshotInferred
+            if log.dosage == nil, let schedule = schedulesByID[log.scheduleID] {
+                log.capture(schedule, inferred: true)
+            }
+        }
+
+        if let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first {
+            preferences.notificationsEnabled = package.preferences.notificationsEnabled
+            preferences.remindersSyncEnabled = package.preferences.remindersSyncEnabled
+            preferences.updatedAt = package.preferences.updatedAt
+        } else {
+            context.insert(LocalPreferences(
+                notificationsEnabled: package.preferences.notificationsEnabled,
+                remindersSyncEnabled: package.preferences.remindersSyncEnabled,
+                updatedAt: package.preferences.updatedAt
+            ))
+        }
+
+        do { try context.save() }
+        catch {
+            context.rollback()
+            for path in filesCreated { try? FileManager.default.removeItem(atPath: path) }
+            throw error
+        }
+        let createdSet = Set(filesCreated)
+        for path in Set(filesToDelete) where !createdSet.contains(path) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
         try? await ReminderService.refresh(context: context)
     }
 
@@ -475,6 +673,46 @@ enum WebDAVAutoSyncSchedule {
         }
         lastFailedAutoSyncAttemptAt = nil
         await performSync(context: context, preferences: item, automatic: false)
+    }
+
+    func pullFromWebDAV(context: ModelContext, mode: WebDAVReadMode) async {
+        guard !isSyncing else { return }
+        guard let item = try? context.fetch(FetchDescriptor<LocalPreferences>()).first,
+              WebDAVAutoSyncSchedule.isConfigured(item) else {
+            lastError = "请先保存 WebDAV 设置"
+            statusMessage = lastError
+            return
+        }
+        let account = item.webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines) + "|" +
+            item.webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = CredentialVault.load(account: account)
+
+        isSyncing = true
+        defer {
+            isSyncing = false
+            updateNextAutoSyncDate(for: item)
+            scheduleBackgroundRefresh(earliestDate: nextAutoSyncDate)
+        }
+        do {
+            let summary = try await WebDAVSyncService.pull(
+                context: context,
+                config: WebDAVConfig(
+                    baseURL: item.webDAVURL,
+                    username: item.webDAVUsername,
+                    password: password,
+                    remotePath: item.webDAVRemotePath
+                ),
+                mode: mode
+            )
+            item.lastSyncedAt = .now
+            try context.save()
+            lastFailedAutoSyncAttemptAt = nil
+            lastError = nil
+            statusMessage = summary.statusText
+        } catch {
+            lastError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
     }
 
     func syncIfNeeded(context: ModelContext, ignoreBackoff: Bool = false) async {

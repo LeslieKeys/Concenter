@@ -10,7 +10,7 @@
 
 [使用说明](使用说明.md)｜[快速上手教程](教程.md)｜[源码仓库](https://mc.llkeys.top:9832/LeslieKeys/Concenter)
 
-<img src="https://img.shields.io/badge/version-1.0.1%20(build%207)-blue?style=flat-square" height="20" alt="Version">
+<img src="https://img.shields.io/badge/version-1.0.1%20(build%208)-blue?style=flat-square" height="20" alt="Version">
 <img src="https://img.shields.io/badge/platform-iOS%20%7C%20iPadOS%20%7C%20macOS%20%7C%20visionOS-black?style=flat-square&logo=apple&logoColor=white" height="20" alt="Platforms">
 <img src="https://img.shields.io/badge/SwiftUI%20%2B%20SwiftData-F05138?style=flat-square&logo=swift&logoColor=white" height="20" alt="SwiftUI + SwiftData">
 <img src="https://img.shields.io/badge/storage-Local%20First-008080?style=flat-square" height="20" alt="Local First">
@@ -49,7 +49,7 @@
 
 ### 本地数据量统计与 WebDAV 同步
 * **清晰透明的本地数据量**：在“我的 → 本地数据量”中一键查看 SwiftData 数据库（含 `-wal` / `-shm`）与说明书 PDF 目录的实际磁盘占用，以及药品、计划、打卡、病例和同步保留标记的数量统计。
-* **WebDAV 手动与每日自动同步**：强制要求 **HTTPS**，密码仅存于系统钥匙串；按记录最后修改时间智能合并药品、计划、打卡、偏好与说明书 PDF。支持开启**每天自动同步 WebDAV**，自定义每日同步时间，结合前台检查、跨日/唤醒事件、定时调度与 iOS/visionOS 后台刷新（`BGAppRefreshTask`）自动完成同步。
+* **WebDAV 双向同步、只读读取与每日自动同步**：强制要求 **HTTPS**，密码仅存于系统钥匙串；按记录最后修改时间智能合并药品、计划、打卡、偏好与说明书 PDF。支持**从 WebDAV 读取（合并到本机 / 覆盖恢复本机）**而不改写远端文件，也支持开启**每天自动同步 WebDAV**，自定义每日同步时间，结合前台检查、跨日/唤醒事件、定时调度与 iOS/visionOS 后台刷新（`BGAppRefreshTask`）自动完成同步。
 
 ## 🏆 为什么选择 Concenter？
 
