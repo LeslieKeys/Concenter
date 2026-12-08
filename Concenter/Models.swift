@@ -89,6 +89,9 @@ import SwiftData
 }
 
 @Model final class LocalIntakeLog {
+    static let statusTaken = "taken"
+    static let statusCancelled = "cancelled"
+
     @Attribute(.unique) var id: UUID
     var scheduleID: Int
     var actualTime: String
@@ -97,10 +100,11 @@ import SwiftData
     var dosage: String? = nil
     var snapshotInferred: Bool? = nil
     var updatedAt: Date
-    init(id: UUID = UUID(), scheduleID: Int, actualTime: String, status: String = "taken", updatedAt: Date = .now) {
+    init(id: UUID = UUID(), scheduleID: Int, actualTime: String, status: String = LocalIntakeLog.statusTaken, updatedAt: Date = .now) {
         self.id = id; self.scheduleID = scheduleID; self.actualTime = actualTime; self.status = status
         self.updatedAt = updatedAt
     }
+    var isTaken: Bool { status == Self.statusTaken }
     var date: Date { ISO8601DateFormatter().date(from: actualTime) ?? .distantPast }
 
     func capture(_ schedule: LocalSchedule, inferred: Bool = false) {
@@ -123,11 +127,14 @@ import SwiftData
     var remindersSyncEnabled: Bool
     var lastSyncedAt: Date?
     var drugInteractionCheckEnabled: Bool = true
-    init(key: String = "default", notificationsEnabled: Bool = true, webDAVURL: String = "", webDAVUsername: String = "", webDAVPassword: String = "", webDAVRemotePath: String = "Concenter/concenter-sync.json", remindersSyncEnabled: Bool = false, lastSyncedAt: Date? = nil, updatedAt: Date = .now) {
+    var webDAVAutoSyncEnabled: Bool = false
+    var webDAVAutoSyncTime: String = "21:00"
+    init(key: String = "default", notificationsEnabled: Bool = true, webDAVURL: String = "", webDAVUsername: String = "", webDAVPassword: String = "", webDAVRemotePath: String = "Concenter/concenter-sync.json", remindersSyncEnabled: Bool = false, lastSyncedAt: Date? = nil, webDAVAutoSyncEnabled: Bool = false, webDAVAutoSyncTime: String = "21:00", updatedAt: Date = .now) {
         self.key = key; self.notificationsEnabled = notificationsEnabled; self.webDAVURL = webDAVURL
         self.webDAVUsername = webDAVUsername; self.webDAVPassword = ""
         self.webDAVRemotePath = webDAVRemotePath; self.remindersSyncEnabled = remindersSyncEnabled
-        self.lastSyncedAt = lastSyncedAt; self.updatedAt = updatedAt
+        self.lastSyncedAt = lastSyncedAt; self.webDAVAutoSyncEnabled = webDAVAutoSyncEnabled
+        self.webDAVAutoSyncTime = webDAVAutoSyncTime; self.updatedAt = updatedAt
     }
 }
 

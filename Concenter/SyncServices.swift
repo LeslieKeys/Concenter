@@ -2,6 +2,11 @@ import Foundation
 import SwiftData
 import EventKit
 import Security
+#if os(iOS) || os(visionOS)
+import BackgroundTasks
+#elseif os(macOS)
+import AppKit
+#endif
 
 struct WebDAVConfig {
     var baseURL: String
@@ -443,6 +448,12 @@ extension JSONDecoder {
     }
 }
 
+enum CredentialLoadResult: Equatable {
+    case loaded(String)
+    case notFound
+    case locked
+}
+
 enum CredentialVault {
     static func save(_ password: String, account: String) throws {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.leslie.concenter.webdav", kSecAttrAccount as String: account]
@@ -451,10 +462,269 @@ enum CredentialVault {
         var item = query; item[kSecValueData as String] = Data(password.utf8)
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw SyncError.message("无法安全保存 WebDAV 密码") }
     }
-    static func load(account: String) -> String {
+
+    static func loadResult(account: String) -> CredentialLoadResult {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.leslie.concenter.webdav", kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data {
+            return .loaded(String(data: data, encoding: .utf8) ?? "")
+        }
+        if status == errSecInteractionNotAllowed {
+            return .locked
+        }
+        return .notFound
+    }
+
+    static func load(account: String) -> String {
+        if case .loaded(let value) = loadResult(account: account) { return value }
+        return ""
+    }
+}
+
+enum WebDAVAutoSyncSchedule {
+    static let defaultTime = "21:00"
+
+    static func parseTime(_ text: String) -> (hour: Int, minute: Int) {
+        let parts = text.split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) else {
+            return (21, 0)
+        }
+        return (parts[0], parts[1])
+    }
+
+    static func formatTime(hour: Int, minute: Int) -> String {
+        String(format: "%02d:%02d", max(0, min(23, hour)), max(0, min(59, minute)))
+    }
+
+    static func date(from timeString: String, on day: Date = .now, calendar: Calendar = .current) -> Date {
+        let parsed = parseTime(timeString)
+        let start = calendar.startOfDay(for: day)
+        return calendar.date(bySettingHour: parsed.hour, minute: parsed.minute, second: 0, of: start) ?? start
+    }
+
+    static func latestScheduledDate(timeString: String, relativeTo now: Date, calendar: Calendar = .current) -> Date {
+        let todaySlot = date(from: timeString, on: now, calendar: calendar)
+        if todaySlot <= now { return todaySlot }
+        return calendar.date(byAdding: .day, value: -1, to: todaySlot) ?? todaySlot.addingTimeInterval(-86_400)
+    }
+
+    static func nextScheduledDate(timeString: String, after now: Date, calendar: Calendar = .current) -> Date {
+        let todaySlot = date(from: timeString, on: now, calendar: calendar)
+        if todaySlot > now { return todaySlot }
+        return calendar.date(byAdding: .day, value: 1, to: todaySlot) ?? todaySlot.addingTimeInterval(86_400)
+    }
+
+    static func isConfigured(_ preferences: LocalPreferences) -> Bool {
+        !preferences.webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !preferences.webDAVRemotePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func isSyncDue(preferences: LocalPreferences, now: Date = .now, calendar: Calendar = .current) -> Bool {
+        guard preferences.webDAVAutoSyncEnabled, isConfigured(preferences) else { return false }
+        let latestSlot = latestScheduledDate(timeString: preferences.webDAVAutoSyncTime, relativeTo: now, calendar: calendar)
+        guard let lastSyncedAt = preferences.lastSyncedAt else { return true }
+        return lastSyncedAt < latestSlot
+    }
+}
+
+@MainActor @Observable final class WebDAVSyncCoordinator {
+    static let backgroundTaskIdentifier = "com.leslie.concenter.webdav.autosync"
+
+    var isSyncing = false
+    var statusMessage: String?
+    var lastError: String?
+    var nextAutoSyncDate: Date?
+
+    private var container: ModelContainer?
+    private var lastFailedAutoSyncAttemptAt: Date?
+    private var schedulerTask: Task<Void, Never>?
+    private var systemObserverTask: Task<Void, Never>?
+    private let retryBackoffSeconds: TimeInterval = 15 * 60
+    private let maxSleepChunkSeconds: TimeInterval = 15 * 60
+
+    func attach(container: ModelContainer) {
+        self.container = container
+        configureSchedule(context: container.mainContext)
+        startSystemObserversIfNeeded()
+    }
+
+    func detach() {
+        schedulerTask?.cancel()
+        schedulerTask = nil
+        systemObserverTask?.cancel()
+        systemObserverTask = nil
+        container = nil
+        nextAutoSyncDate = nil
+    }
+
+    func syncManual(context: ModelContext) async {
+        guard !isSyncing else { return }
+        guard let item = try? context.fetch(FetchDescriptor<LocalPreferences>()).first,
+              WebDAVAutoSyncSchedule.isConfigured(item) else {
+            lastError = "请先保存 WebDAV 设置"
+            statusMessage = lastError
+            return
+        }
+        lastFailedAutoSyncAttemptAt = nil
+        await performSync(context: context, preferences: item, automatic: false)
+    }
+
+    func syncIfNeeded(context: ModelContext, ignoreBackoff: Bool = false) async {
+        guard !isSyncing else { return }
+        guard let item = try? context.fetch(FetchDescriptor<LocalPreferences>()).first else {
+            nextAutoSyncDate = nil
+            return
+        }
+        updateNextAutoSyncDate(for: item)
+        guard WebDAVAutoSyncSchedule.isSyncDue(preferences: item) else { return }
+        if !ignoreBackoff, let lastFailure = lastFailedAutoSyncAttemptAt,
+           Date.now.timeIntervalSince(lastFailure) < retryBackoffSeconds {
+            return
+        }
+        await performSync(context: context, preferences: item, automatic: true)
+    }
+
+    func configureSchedule(context: ModelContext) {
+        schedulerTask?.cancel()
+        schedulerTask = nil
+        guard let item = try? context.fetch(FetchDescriptor<LocalPreferences>()).first,
+              item.webDAVAutoSyncEnabled,
+              WebDAVAutoSyncSchedule.isConfigured(item) else {
+            nextAutoSyncDate = nil
+            scheduleBackgroundRefresh(earliestDate: nil)
+            return
+        }
+        let next = WebDAVAutoSyncSchedule.nextScheduledDate(timeString: item.webDAVAutoSyncTime, after: .now)
+        nextAutoSyncDate = next
+        scheduleBackgroundRefresh(earliestDate: next)
+        schedulerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let container = self.container else { return }
+                let mainContext = container.mainContext
+                guard let pref = try? mainContext.fetch(FetchDescriptor<LocalPreferences>()).first,
+                      pref.webDAVAutoSyncEnabled,
+                      WebDAVAutoSyncSchedule.isConfigured(pref) else {
+                    self.nextAutoSyncDate = nil
+                    return
+                }
+                let target = WebDAVAutoSyncSchedule.nextScheduledDate(timeString: pref.webDAVAutoSyncTime, after: .now)
+                self.nextAutoSyncDate = target
+                let remaining = target.timeIntervalSinceNow
+                if remaining > 1 {
+                    let sleepDuration = min(remaining, self.maxSleepChunkSeconds)
+                    do { try await Task.sleep(for: .seconds(sleepDuration)) }
+                    catch { return }
+                } else {
+                    do { try await Task.sleep(for: .seconds(1)) }
+                    catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                await self.syncIfNeeded(context: mainContext)
+            }
+        }
+    }
+
+    func handleBackgroundRefresh(container: ModelContainer? = nil) async {
+        guard let activeContainer = container ?? self.container else { return }
+        if self.container == nil { self.container = activeContainer }
+        let context = activeContainer.mainContext
+        await syncIfNeeded(context: context, ignoreBackoff: true)
+        configureSchedule(context: context)
+    }
+
+    private func performSync(context: ModelContext, preferences: LocalPreferences, automatic: Bool) async {
+        let account = preferences.webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines) + "|" +
+            preferences.webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let passwordResult = CredentialVault.loadResult(account: account)
+        let password: String
+        switch passwordResult {
+        case .loaded(let value):
+            password = value
+        case .notFound:
+            password = ""
+        case .locked:
+            if automatic {
+                // Device is locked in background; retry once unlocked and active.
+                statusMessage = "设备锁定时无法读取钥匙串密码，解锁后将自动重试"
+                return
+            }
+            password = ""
+        }
+
+        isSyncing = true
+        defer {
+            isSyncing = false
+            updateNextAutoSyncDate(for: preferences)
+            scheduleBackgroundRefresh(earliestDate: nextAutoSyncDate)
+        }
+        do {
+            let date = try await WebDAVSyncService.synchronize(
+                context: context,
+                config: WebDAVConfig(
+                    baseURL: preferences.webDAVURL,
+                    username: preferences.webDAVUsername,
+                    password: password,
+                    remotePath: preferences.webDAVRemotePath
+                )
+            )
+            preferences.lastSyncedAt = .now
+            try context.save()
+            lastFailedAutoSyncAttemptAt = nil
+            lastError = nil
+            statusMessage = automatic
+                ? "自动同步完成：\(date)（按最后修改时间合并）"
+                : "同步完成：\(date)（按最后修改时间合并）"
+        } catch {
+            if automatic { lastFailedAutoSyncAttemptAt = .now }
+            lastError = error.localizedDescription
+            statusMessage = automatic
+                ? "自动同步失败：\(error.localizedDescription)"
+                : error.localizedDescription
+        }
+    }
+
+    private func updateNextAutoSyncDate(for preferences: LocalPreferences) {
+        guard preferences.webDAVAutoSyncEnabled, WebDAVAutoSyncSchedule.isConfigured(preferences) else {
+            nextAutoSyncDate = nil
+            return
+        }
+        nextAutoSyncDate = WebDAVAutoSyncSchedule.nextScheduledDate(timeString: preferences.webDAVAutoSyncTime, after: .now)
+    }
+
+    private func scheduleBackgroundRefresh(earliestDate: Date?) {
+        #if os(iOS) || os(visionOS)
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.backgroundTaskIdentifier)
+        guard let earliestDate else { return }
+        let request = BGAppRefreshTaskRequest(identifier: Self.backgroundTaskIdentifier)
+        request.earliestBeginDate = earliestDate
+        BGTaskScheduler.shared.submitTaskRequest(request) { _ in
+            // Ignored on Simulator or when Background App Refresh is disabled in system settings.
+        }
+        #endif
+    }
+
+    private func startSystemObserversIfNeeded() {
+        guard systemObserverTask == nil else { return }
+        systemObserverTask = Task { [weak self] in
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { @MainActor [weak self] in
+                    for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged) {
+                        guard let self, let container = self.container else { return }
+                        await self.syncIfNeeded(context: container.mainContext)
+                        self.configureSchedule(context: container.mainContext)
+                    }
+                }
+                #if os(macOS)
+                group.addTask { @MainActor [weak self] in
+                    for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification) {
+                        guard let self, let container = self.container else { return }
+                        await self.syncIfNeeded(context: container.mainContext)
+                        self.configureSchedule(context: container.mainContext)
+                    }
+                }
+                #endif
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@ import SwiftData
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.modelContext) private var modelContext
+    @Environment(WebDAVSyncCoordinator.self) private var syncCoordinator
     @State private var selection = AppSection.calendar
     @State private var interactionCoordinator = DrugInteractionCoordinator()
     @State private var reminderError: String?
@@ -14,7 +15,13 @@ struct ContentView: View {
         mainInterface
         .tint(Color.accentColor)
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await refreshReminders() } }
+            if phase == .active {
+                Task {
+                    await refreshReminders()
+                    await syncCoordinator.syncIfNeeded(context: modelContext)
+                    syncCoordinator.configureSchedule(context: modelContext)
+                }
+            }
         }
         .alert("通知更新失败", isPresented: Binding(get: { reminderError != nil }, set: { if !$0 { reminderError = nil } })) {
             Button("好", role: .cancel) { reminderError = nil }
@@ -102,6 +109,9 @@ struct CalendarView: View {
     @State private var showingAdd = false
     @State private var isLoading = true
     @State private var error: String?
+    @State private var makeupTarget: LocalSchedule?
+    @State private var makeupTime: Date = .now
+    @State private var cancelTarget: LocalSchedule?
 
     private var todaysSchedules: [LocalSchedule] {
         let weekday = Calendar.current.component(.weekday, from: selectedDate)
@@ -112,7 +122,23 @@ struct CalendarView: View {
             ($0.startDate == nil || $0.startDate! <= selected) && ($0.endDate == nil || $0.endDate! >= selected)
         }
     }
-    private var loggedScheduleIDs: Set<Int> { Set(localLogs.filter { Calendar.current.isDate($0.date, inSameDayAs: selectedDate) }.map(\.scheduleID)) }
+
+    private var isToday: Bool { Calendar.current.isDateInToday(selectedDate) }
+    private var isPastDay: Bool {
+        Calendar.current.startOfDay(for: selectedDate) < Calendar.current.startOfDay(for: .now)
+    }
+
+    private func activeLogs(for scheduleID: Int, on date: Date) -> [LocalIntakeLog] {
+        localLogs.filter {
+            $0.isTaken &&
+            $0.scheduleID == scheduleID &&
+            Calendar.current.isDate($0.date, inSameDayAs: date)
+        }
+    }
+
+    private func activeLog(for schedule: LocalSchedule) -> LocalIntakeLog? {
+        activeLogs(for: schedule.id, on: selectedDate).sorted { $0.date > $1.date }.first
+    }
 
     var body: some View {
         List {
@@ -126,20 +152,57 @@ struct CalendarView: View {
                 if isLoading { ProgressView().frame(maxWidth: .infinity) }
                 else if todaysSchedules.isEmpty { ContentUnavailableView("今天没有提醒", systemImage: "checkmark.circle") }
                 ForEach(todaysSchedules) { item in
+                    let log = activeLog(for: item)
                     HStack(spacing: 12) {
-                            Image(systemName: DosageFormIcon.symbol(item.icon)).foregroundStyle(.teal).frame(width: 34, height: 34).background(.teal.opacity(0.1), in: Circle())
+                        Image(systemName: DosageFormIcon.symbol(item.icon)).foregroundStyle(.teal).frame(width: 34, height: 34).background(.teal.opacity(0.1), in: Circle())
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.drugName).fontWeight(.semibold)
                             Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")").font(.caption).foregroundStyle(.secondary)
+                            if let log {
+                                Label("已服 · \(log.date.formatted(date: .omitted, time: .shortened))", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
                         }
                         Spacer()
-                        if loggedScheduleIDs.contains(item.id) {
-                            Label("已服", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                        if log != nil {
+                            Button("取消打卡") { cancelTarget = item }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        } else if isToday {
+                            Button("打卡") { Task { await take(item, at: .now) } }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        } else if isPastDay {
+                            Button("补打卡") { beginMakeup(for: item) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                         } else {
-                            Button("打卡") { Task { await take(item) } }.buttonStyle(.borderedProminent).controlSize(.small)
-                                .disabled(!Calendar.current.isDateInToday(selectedDate))
+                            Button("打卡") { }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(true)
                         }
-                    }.padding(.vertical, 4)
+                    }
+                    .padding(.vertical, 4)
+                    .swipeActions(edge: .trailing) {
+                        if log != nil {
+                            Button("取消打卡", role: .destructive) { cancelTarget = item }
+                        } else if isToday || isPastDay {
+                            Button("补打卡") { beginMakeup(for: item) }.tint(.teal)
+                        }
+                    }
+                    .contextMenu {
+                        if log != nil {
+                            Button("取消打卡", systemImage: "arrow.uturn.backward.circle", role: .destructive) {
+                                cancelTarget = item
+                            }
+                        } else if isToday || isPastDay {
+                            Button("按指定时间补打卡", systemImage: "clock.badge.checkmark") {
+                                beginMakeup(for: item)
+                            }
+                        }
+                    }
                 }
             }
             if let error { Section { Text(error).foregroundStyle(.red) } }
@@ -152,6 +215,32 @@ struct CalendarView: View {
             }
         }
         .sheet(isPresented: $showingAdd) { ScheduleEditorView { Task { await load() } } }
+        .sheet(item: $makeupTarget) { schedule in
+            MakeupCheckInSheet(
+                schedule: schedule,
+                date: selectedDate,
+                time: $makeupTime,
+                allowedRange: makeupAllowedRange(for: selectedDate)
+            ) { chosenTime in
+                Task { await take(schedule, at: chosenTime) }
+            }
+        }
+        .confirmationDialog(
+            "取消这次打卡？",
+            isPresented: Binding(get: { cancelTarget != nil }, set: { if !$0 { cancelTarget = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let schedule = cancelTarget {
+                Button("取消打卡", role: .destructive) {
+                    cancelTarget = nil
+                    Task { await cancelCheckIn(schedule) }
+                }
+            }
+        } message: {
+            if let schedule = cancelTarget {
+                Text("将取消“\(schedule.drugName)”在 \(selectedDate.formatted(date: .abbreviated, time: .omitted)) 的服药记录，并同步更新浓度曲线。")
+            }
+        }
         .refreshable { await load() }
         .task { await load() }
     }
@@ -171,15 +260,124 @@ struct CalendarView: View {
         catch { self.error = error.localizedDescription }
     }
 
-    private func take(_ schedule: LocalSchedule) async {
-        guard Calendar.current.isDateInToday(selectedDate), schedule.deletedAt == nil else { return }
+    private func beginMakeup(for schedule: LocalSchedule) {
+        makeupTime = defaultMakeupTime(for: schedule, on: selectedDate)
+        makeupTarget = schedule
+    }
+
+    private func defaultMakeupTime(for schedule: LocalSchedule, on date: Date) -> Date {
+        let calendar = Calendar.current
+        let dayStart = calendar.startOfDay(for: date)
+        let parts = schedule.reminderTime.split(separator: ":").compactMap { Int($0) }
+        let candidate: Date
+        if parts.count == 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]),
+           let scheduled = calendar.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: dayStart) {
+            candidate = scheduled
+        } else {
+            candidate = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: dayStart) ?? dayStart
+        }
+        return min(candidate, Date.now)
+    }
+
+    private func makeupAllowedRange(for date: Date) -> ClosedRange<Date> {
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: date)
+        if calendar.isDateInToday(date) {
+            return start...max(start, Date.now)
+        }
+        let end = calendar.date(bySettingHour: 23, minute: 59, second: 59, of: start) ?? start.addingTimeInterval(86_399)
+        return start...end
+    }
+
+    private func take(_ schedule: LocalSchedule, at timestamp: Date) async {
+        let calendar = Calendar.current
+        guard schedule.deletedAt == nil,
+              calendar.startOfDay(for: selectedDate) <= calendar.startOfDay(for: .now) else { return }
+        guard activeLogs(for: schedule.id, on: selectedDate).isEmpty else { return }
+        let components = calendar.dateComponents([.hour, .minute, .second], from: timestamp)
+        let dayStart = calendar.startOfDay(for: selectedDate)
+        let normalizedTimestamp = calendar.date(
+            bySettingHour: components.hour ?? 0,
+            minute: components.minute ?? 0,
+            second: components.second ?? 0,
+            of: dayStart
+        ) ?? dayStart
+        guard normalizedTimestamp <= Date.now.addingTimeInterval(60) else {
+            error = "不能为未来时间打卡"
+            return
+        }
+        let actualDate = min(normalizedTimestamp, Date.now)
         do {
-            let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: .now))
+            let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: actualDate))
             log.capture(schedule)
             modelContext.insert(log)
             try modelContext.save()
+            error = nil
             await loadLogs()
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func cancelCheckIn(_ schedule: LocalSchedule) async {
+        let targets = activeLogs(for: schedule.id, on: selectedDate)
+        guard !targets.isEmpty else { return }
+        let now = Date.now
+        do {
+            for log in targets {
+                log.status = LocalIntakeLog.statusCancelled
+                log.updatedAt = now
+            }
+            try modelContext.save()
+            error = nil
+            await loadLogs()
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct MakeupCheckInSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let schedule: LocalSchedule
+    let date: Date
+    @Binding var time: Date
+    let allowedRange: ClosedRange<Date>
+    let onConfirm: (Date) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("补打卡信息") {
+                    LabeledContent("药品", value: schedule.drugName)
+                    LabeledContent("剂量", value: schedule.dosage)
+                    LabeledContent("日期", value: date.formatted(date: .complete, time: .omitted))
+                    DatePicker("实际服药时间", selection: $time, in: allowedRange, displayedComponents: .hourAndMinute)
+                }
+                Section {
+                    Text("将按所选日期和实际服药时间补记打卡，并纳入浓度曲线与 WebDAV 同步。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("补打卡")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认补打卡") {
+                        onConfirm(time)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium])
+        #else
+        .frame(minWidth: 320, minHeight: 280)
+        #endif
     }
 }
 
@@ -963,6 +1161,11 @@ struct ProfileView: View {
                     Label("通知与同步", systemImage: "arrow.triangle.2.circlepath")
                 }
                 NavigationLink {
+                    LocalDataStatsView()
+                } label: {
+                    Label("本地数据量", systemImage: "internaldrive")
+                }
+                NavigationLink {
                     DataPrivacyView()
                 } label: {
                     Label("数据与隐私", systemImage: "hand.raised")
@@ -983,6 +1186,7 @@ struct ProfileView: View {
 
 struct SyncSettingsView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(WebDAVSyncCoordinator.self) private var syncCoordinator
     @Query private var preferences: [LocalPreferences]
     @State private var settings = AppSettings(notificationsEnabled: true)
     @State private var error: String?
@@ -990,19 +1194,28 @@ struct SyncSettingsView: View {
     @State private var webDAVUsername = ""
     @State private var webDAVPassword = ""
     @State private var remotePath = "Concenter/concenter-sync.json"
+    @State private var webDAVAutoSyncEnabled = false
+    @State private var webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: WebDAVAutoSyncSchedule.defaultTime)
     @State private var remindersSyncEnabled = false
-    @State private var isSyncing = false
-    @State private var syncStatus: String?
+    @State private var isSyncingCalendar = false
+    @State private var calendarSyncStatus: String?
+    @State private var webDAVSaveStatus: String?
     @State private var deepSeekKey = ""
     @State private var aiStatus: String?
     @State private var isTestingAI = false
+    @State private var didLoadPreferences = false
 
     private var preference: LocalPreferences? { preferences.first }
+    private var hasSavedWebDAVConfig: Bool {
+        guard let preference else { return false }
+        return WebDAVAutoSyncSchedule.isConfigured(preference)
+    }
 
     var body: some View {
         Form {
-                Section("用药通知") {
+            Section("用药通知") {
                 Toggle("用药通知", isOn: $settings.notificationsEnabled).onChange(of: settings.notificationsEnabled) { _, enabled in
+                    guard didLoadPreferences else { return }
                     Task {
                         if enabled, !(await ReminderService.requestPermission()) {
                             self.error = "系统通知权限未开启。请在系统设置中允许 Concenter 发送通知。"
@@ -1035,11 +1248,15 @@ struct SyncSettingsView: View {
             Section("Apple 日历") {
                 Toggle("同步到 Apple 日历", isOn: $remindersSyncEnabled)
                     .onChange(of: remindersSyncEnabled) { _, enabled in
+                        guard didLoadPreferences else { return }
                         Task { await updateAppleCalendarSync(enabled: enabled) }
                     }
                 Button { Task { await syncAppleCalendar() } } label: {
-                    if isSyncing { ProgressView() } else { Label("立即同步日历", systemImage: "calendar.badge.clock") }
-                }.disabled(isSyncing || !remindersSyncEnabled)
+                    if isSyncingCalendar { ProgressView() } else { Label("立即同步日历", systemImage: "calendar.badge.clock") }
+                }.disabled(isSyncingCalendar || !remindersSyncEnabled)
+                if let calendarSyncStatus {
+                    Text(calendarSyncStatus).font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("WebDAV 跨设备同步") {
                 TextField("WebDAV 地址（https://…）", text: $webDAVURL)
@@ -1052,13 +1269,35 @@ struct SyncSettingsView: View {
                 Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、部分设置及说明书 PDF；病例不会同步。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 WebDAV 设置") { saveWebDAV() }
+                Toggle("每天自动同步 WebDAV", isOn: $webDAVAutoSyncEnabled)
+                    .disabled(!hasSavedWebDAVConfig)
+                    .onChange(of: webDAVAutoSyncEnabled) { _, enabled in
+                        guard didLoadPreferences else { return }
+                        saveAutoSyncSettings(enabled: enabled, time: webDAVAutoSyncTime)
+                    }
+                if webDAVAutoSyncEnabled && hasSavedWebDAVConfig {
+                    DatePicker("每日同步时间", selection: $webDAVAutoSyncTime, displayedComponents: .hourAndMinute)
+                        .onChange(of: webDAVAutoSyncTime) { _, newTime in
+                            guard didLoadPreferences else { return }
+                            saveAutoSyncSettings(enabled: webDAVAutoSyncEnabled, time: newTime)
+                        }
+                    if let next = syncCoordinator.nextAutoSyncDate {
+                        LabeledContent("下次自动同步", value: next.formatted(date: .abbreviated, time: .shortened))
+                    }
+                }
+                Text(hasSavedWebDAVConfig
+                     ? "开启后每天到达设定时间时自动同步；若当时应用未运行，将在后台刷新或下次打开应用时自动补同步。"
+                     : "请先填写并点击“保存 WebDAV 设置”，再开启每天自动同步。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button { Task { await syncWebDAV() } } label: {
-                    if isSyncing { ProgressView() } else { Label("立即同步到 WebDAV", systemImage: "arrow.triangle.2.circlepath") }
-                }.disabled(isSyncing || webDAVURL.isEmpty || remotePath.isEmpty)
+                    if syncCoordinator.isSyncing { ProgressView() } else { Label("立即同步到 WebDAV", systemImage: "arrow.triangle.2.circlepath") }
+                }.disabled(syncCoordinator.isSyncing || webDAVURL.isEmpty || remotePath.isEmpty)
                 if let last = preference?.lastSyncedAt {
                     LabeledContent("上次 WebDAV 同步", value: last.formatted(date: .abbreviated, time: .shortened))
                 }
-                if let syncStatus { Text(syncStatus).font(.caption).foregroundStyle(.secondary) }
+                if let displayedStatus = syncCoordinator.statusMessage ?? webDAVSaveStatus {
+                    Text(displayedStatus).font(.caption).foregroundStyle(syncCoordinator.lastError != nil ? .red : .secondary)
+                }
             }
             Section("DeepSeek 用药分析") {
                 SecureField("DeepSeek API Key", text: $deepSeekKey)
@@ -1078,13 +1317,18 @@ struct SyncSettingsView: View {
         .nativeGroupedListStyle()
         .navigationTitle("通知与同步")
         .task {
+            didLoadPreferences = false
             settings.notificationsEnabled = preferences.first?.notificationsEnabled ?? true
             remindersSyncEnabled = preferences.first?.remindersSyncEnabled ?? false
             webDAVURL = preferences.first?.webDAVURL ?? ""
             webDAVUsername = preferences.first?.webDAVUsername ?? ""
             remotePath = preferences.first?.webDAVRemotePath ?? "Concenter/concenter-sync.json"
+            webDAVAutoSyncEnabled = preferences.first?.webDAVAutoSyncEnabled ?? false
+            webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: preferences.first?.webDAVAutoSyncTime ?? WebDAVAutoSyncSchedule.defaultTime)
             webDAVPassword = CredentialVault.load(account: credentialAccount)
             deepSeekKey = CredentialVault.load(account: "deepseek-api-key")
+            syncCoordinator.configureSchedule(context: modelContext)
+            didLoadPreferences = true
         }
     }
 
@@ -1092,13 +1336,45 @@ struct SyncSettingsView: View {
         do {
             webDAVURL = webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines)
             webDAVUsername = webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedPath = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            remotePath = cleanedPath
             try CredentialVault.save(webDAVPassword, account: credentialAccount)
             let item = preference ?? LocalPreferences()
-            item.webDAVURL = webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            item.webDAVUsername = webDAVUsername; item.webDAVRemotePath = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            item.webDAVURL = webDAVURL
+            item.webDAVUsername = webDAVUsername
+            item.webDAVRemotePath = cleanedPath
+            if !WebDAVAutoSyncSchedule.isConfigured(item) {
+                item.webDAVAutoSyncEnabled = false
+                webDAVAutoSyncEnabled = false
+            }
             item.updatedAt = .now
             if preference == nil { modelContext.insert(item) }
-            try modelContext.save(); syncStatus = "WebDAV 设置已保存"
+            try modelContext.save()
+            syncCoordinator.configureSchedule(context: modelContext)
+            syncCoordinator.lastError = nil
+            syncCoordinator.statusMessage = nil
+            webDAVSaveStatus = "WebDAV 设置已保存"
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func saveAutoSyncSettings(enabled: Bool, time: Date) {
+        do {
+            let item = preference ?? LocalPreferences()
+            let components = Calendar.current.dateComponents([.hour, .minute], from: time)
+            item.webDAVAutoSyncEnabled = enabled && WebDAVAutoSyncSchedule.isConfigured(item)
+            item.webDAVAutoSyncTime = WebDAVAutoSyncSchedule.formatTime(
+                hour: components.hour ?? 21,
+                minute: components.minute ?? 0
+            )
+            item.updatedAt = .now
+            if preference == nil { modelContext.insert(item) }
+            try modelContext.save()
+            syncCoordinator.configureSchedule(context: modelContext)
+            if item.webDAVAutoSyncEnabled {
+                Task { await syncCoordinator.syncIfNeeded(context: modelContext, ignoreBackoff: true) }
+            }
+            error = nil
         } catch { self.error = error.localizedDescription }
     }
 
@@ -1122,17 +1398,8 @@ struct SyncSettingsView: View {
     }
 
     private func syncWebDAV() async {
-        guard preference != nil else { error = "请先保存 WebDAV 设置"; return }
-        isSyncing = true; defer { isSyncing = false }
-        do {
-            guard let item = preference else { throw APIError.server("WebDAV 设置不存在") }
-            let account = item.webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines) + "|" + item.webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-            let password = CredentialVault.load(account: account)
-            let date = try await WebDAVSyncService.synchronize(context: modelContext,
-                config: WebDAVConfig(baseURL: item.webDAVURL, username: item.webDAVUsername, password: password, remotePath: item.webDAVRemotePath))
-            item.lastSyncedAt = .now; try modelContext.save()
-            syncStatus = "同步完成：\(date)（按最后修改时间合并）"; error = nil
-        } catch { syncStatus = error.localizedDescription }
+        await syncCoordinator.syncManual(context: modelContext)
+        error = nil
     }
 
     private func updateAppleCalendarSync(enabled: Bool) async {
@@ -1145,12 +1412,12 @@ struct SyncSettingsView: View {
             if enabled {
                 await syncAppleCalendar()
             } else {
-                syncStatus = try await AppleCalendarService.removeManagedEvents()
+                calendarSyncStatus = try await AppleCalendarService.removeManagedEvents()
                 error = nil
             }
         } catch {
             if enabled {
-                syncStatus = error.localizedDescription
+                calendarSyncStatus = error.localizedDescription
             } else {
                 self.error = "已关闭 Apple 日历同步，但移除旧事件失败：\(error.localizedDescription)"
             }
@@ -1158,12 +1425,88 @@ struct SyncSettingsView: View {
     }
 
     private func syncAppleCalendar() async {
-        isSyncing = true; defer { isSyncing = false }
+        isSyncingCalendar = true; defer { isSyncingCalendar = false }
         do {
             let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-            syncStatus = try await AppleCalendarService.sync(schedules)
+            calendarSyncStatus = try await AppleCalendarService.sync(schedules)
             error = nil
-        } catch { syncStatus = error.localizedDescription }
+        } catch { calendarSyncStatus = error.localizedDescription }
+    }
+}
+
+struct LocalDataStatsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @State private var snapshot: LocalStorageSnapshot?
+    @State private var error: String?
+
+    var body: some View {
+        List {
+            if let snapshot {
+                Section("存储空间占用") {
+                    LabeledContent("本机总占用") {
+                        Text(snapshot.formattedTotalSize)
+                            .fontWeight(.semibold)
+                    }
+                    LabeledContent("本机数据库", value: snapshot.formattedDatabaseSize)
+                    LabeledContent("药品说明书 PDF", value: "\(snapshot.instructionPDFCount) 份 · \(snapshot.formattedPDFSize)")
+                }
+                Section("本机记录数量") {
+                    LabeledContent("药品库", value: "\(snapshot.activeDrugCount) 种")
+                    LabeledContent("活动提醒计划", value: "\(snapshot.activeScheduleCount) 条")
+                    LabeledContent("已归档计划", value: "\(snapshot.archivedScheduleCount) 条")
+                    LabeledContent("服药打卡记录", value: "\(snapshot.takenLogCount) 次")
+                    LabeledContent("就诊病例（仅本机）", value: "\(snapshot.caseRecordCount) 条")
+                    LabeledContent("有效记录合计") {
+                        Text("\(snapshot.activeRecordTotal) 条")
+                            .fontWeight(.semibold)
+                    }
+                }
+                if snapshot.tombstoneRecordTotal > 0 {
+                    Section {
+                        if snapshot.cancelledLogCount > 0 {
+                            LabeledContent("已取消打卡", value: "\(snapshot.cancelledLogCount) 条")
+                        }
+                        if snapshot.deletedDrugCount > 0 {
+                            LabeledContent("已删除药品标记", value: "\(snapshot.deletedDrugCount) 条")
+                        }
+                        if snapshot.deletedScheduleCount > 0 {
+                            LabeledContent("已删除计划标记", value: "\(snapshot.deletedScheduleCount) 条")
+                        }
+                    } header: {
+                        Text("同步保留标记")
+                    } footer: {
+                        Text("已取消的打卡和已删除的记录会以轻量标记保留，以便 WebDAV 同步时将取消或删除同步到其他设备。")
+                    }
+                }
+                Section {
+                    LabeledContent("统计时间", value: snapshot.measuredAt.formatted(date: .abbreviated, time: .standard))
+                }
+            } else if error == nil {
+                ProgressView("正在统计本机数据…")
+                    .frame(maxWidth: .infinity)
+            }
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("本地数据量")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { loadStats() } label: { Label("刷新", systemImage: "arrow.clockwise") }
+            }
+        }
+        .refreshable { loadStats() }
+        .task { loadStats() }
+    }
+
+    private func loadStats() {
+        do {
+            snapshot = try LocalStorageService.measure(context: modelContext)
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 }
 
@@ -1172,11 +1515,16 @@ struct DataPrivacyView: View {
         List {
             Section("本机数据") {
                 Label("数据默认保存在本机", systemImage: "iphone.gen3")
-                Text("提醒、药品、打卡记录和病例保存在此设备。应用不会在后台上传数据。")
+                Text("提醒、药品、打卡记录和病例默认保存在此设备。未开启自动同步时，应用不会自动上传数据。")
                     .font(.subheadline).foregroundStyle(.secondary)
+                NavigationLink {
+                    LocalDataStatsView()
+                } label: {
+                    Label("查看本地数据量", systemImage: "internaldrive")
+                }
             }
             Section("WebDAV 同步") {
-                Text("开启 WebDAV 后，药品、提醒、打卡、部分设置及说明书 PDF 会上传到你配置的服务器；病例不会同步。建议使用 HTTPS 和专用应用密码。")
+                Text("配置 WebDAV 后，你可以手动同步，或开启“每天自动同步 WebDAV”在每天设定时间自动同步。药品、提醒、打卡、部分设置及说明书 PDF 会上传到你配置的服务器；病例不会同步。建议使用 HTTPS 和专用应用密码。")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Label("WebDAV 密码保存在系统钥匙串", systemImage: "key.horizontal")
             }
@@ -1234,4 +1582,4 @@ typealias PlatformColor = UIColor
 private extension Color { init(platformColor: UIColor) { self.init(uiColor: platformColor) } }
 #endif
 
-#Preview { ContentView() }
+#Preview { ContentView().environment(WebDAVSyncCoordinator()) }

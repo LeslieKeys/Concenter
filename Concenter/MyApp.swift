@@ -5,6 +5,7 @@ import SwiftData
     @State private var container: ModelContainer?
     @State private var startupError: String?
     @State private var showingResetConfirmation = false
+    @State private var syncCoordinator = WebDAVSyncCoordinator()
 
     init() {
         _container = State(initialValue: nil)
@@ -15,7 +16,13 @@ import SwiftData
     var body: some Scene {
         WindowGroup {
             if let container {
-                ContentView().modelContainer(container)
+                ContentView()
+                    .modelContainer(container)
+                    .environment(syncCoordinator)
+                    .task(id: ObjectIdentifier(container)) {
+                        syncCoordinator.attach(container: container)
+                        await syncCoordinator.syncIfNeeded(context: container.mainContext)
+                    }
             } else {
                 VStack(spacing: 16) {
                     ContentUnavailableView("无法打开本机数据", systemImage: "externaldrive.badge.exclamationmark",
@@ -28,6 +35,11 @@ import SwiftData
                 }
             }
         }
+        #if os(iOS) || os(visionOS)
+        .backgroundTask(.appRefresh(WebDAVSyncCoordinator.backgroundTaskIdentifier)) {
+            await syncCoordinator.handleBackgroundRefresh(container: container)
+        }
+        #endif
     }
 
     private func openStore() {
@@ -49,6 +61,8 @@ import SwiftData
     }
 
     private func resetStore() {
+        syncCoordinator.detach()
+        container = nil
         let base = URL.applicationSupportDirectory
         for suffix in ["", "-wal", "-shm"] {
             let url = base.appending(path: "ConcenterLocal.store\(suffix)")
