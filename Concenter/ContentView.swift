@@ -1376,6 +1376,9 @@ struct SyncSettingsView: View {
                 if let last = preference?.lastSyncedAt {
                     LabeledContent("上次 WebDAV 同步", value: last.formatted(date: .abbreviated, time: .shortened))
                 }
+                if let lastPulled = preference?.lastPulledAt {
+                    LabeledContent("上次 WebDAV 读取", value: lastPulled.formatted(date: .abbreviated, time: .shortened))
+                }
                 if let displayedStatus = syncCoordinator.statusMessage ?? webDAVSaveStatus {
                     Text(displayedStatus).font(.caption).foregroundStyle(syncCoordinator.lastError != nil ? .red : .secondary)
                 }

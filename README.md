@@ -10,7 +10,7 @@
 
 [使用说明](使用说明.md)｜[快速上手教程](教程.md)｜[源码仓库](https://mc.llkeys.top:9832/LeslieKeys/Concenter)
 
-<img src="https://img.shields.io/badge/version-1.0.1%20(build%208)-blue?style=flat-square" height="20" alt="Version">
+<img src="https://img.shields.io/badge/version-1.0.1%20(build%209)-blue?style=flat-square" height="20" alt="Version">
 <img src="https://img.shields.io/badge/platform-iOS%20%7C%20iPadOS%20%7C%20macOS%20%7C%20visionOS-black?style=flat-square&logo=apple&logoColor=white" height="20" alt="Platforms">
 <img src="https://img.shields.io/badge/SwiftUI%20%2B%20SwiftData-F05138?style=flat-square&logo=swift&logoColor=white" height="20" alt="SwiftUI + SwiftData">
 <img src="https://img.shields.io/badge/storage-Local%20First-008080?style=flat-square" height="20" alt="Local First">

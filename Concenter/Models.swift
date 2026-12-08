@@ -127,14 +127,16 @@ import SwiftData
     // Retained for compatibility with existing SwiftData stores and WebDAV packages.
     var remindersSyncEnabled: Bool
     var lastSyncedAt: Date?
+    var lastPulledAt: Date? = nil
     var drugInteractionCheckEnabled: Bool = true
     var webDAVAutoSyncEnabled: Bool = false
     var webDAVAutoSyncTime: String = "21:00"
-    init(key: String = "default", notificationsEnabled: Bool = true, webDAVURL: String = "", webDAVUsername: String = "", webDAVPassword: String = "", webDAVRemotePath: String = "Concenter/concenter-sync.json", remindersSyncEnabled: Bool = false, lastSyncedAt: Date? = nil, webDAVAutoSyncEnabled: Bool = false, webDAVAutoSyncTime: String = "21:00", updatedAt: Date = .now) {
+    init(key: String = "default", notificationsEnabled: Bool = true, webDAVURL: String = "", webDAVUsername: String = "", webDAVPassword: String = "", webDAVRemotePath: String = "Concenter/concenter-sync.json", remindersSyncEnabled: Bool = false, lastSyncedAt: Date? = nil, lastPulledAt: Date? = nil, webDAVAutoSyncEnabled: Bool = false, webDAVAutoSyncTime: String = "21:00", updatedAt: Date = .now) {
         self.key = key; self.notificationsEnabled = notificationsEnabled; self.webDAVURL = webDAVURL
         self.webDAVUsername = webDAVUsername; self.webDAVPassword = ""
         self.webDAVRemotePath = webDAVRemotePath; self.remindersSyncEnabled = remindersSyncEnabled
-        self.lastSyncedAt = lastSyncedAt; self.webDAVAutoSyncEnabled = webDAVAutoSyncEnabled
+        self.lastSyncedAt = lastSyncedAt; self.lastPulledAt = lastPulledAt
+        self.webDAVAutoSyncEnabled = webDAVAutoSyncEnabled
         self.webDAVAutoSyncTime = webDAVAutoSyncTime; self.updatedAt = updatedAt
     }
 }

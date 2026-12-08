@@ -704,9 +704,8 @@ enum WebDAVAutoSyncSchedule {
                 ),
                 mode: mode
             )
-            item.lastSyncedAt = .now
+            item.lastPulledAt = .now
             try context.save()
-            lastFailedAutoSyncAttemptAt = nil
             lastError = nil
             statusMessage = summary.statusText
         } catch {
