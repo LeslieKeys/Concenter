@@ -8,9 +8,14 @@ import SwiftData
     @State private var syncCoordinator = WebDAVSyncCoordinator()
 
     init() {
-        _container = State(initialValue: nil)
-        _startupError = State(initialValue: nil)
-        openStore()
+        switch Self.makeContainer() {
+        case .success(let store):
+            _container = State(initialValue: store)
+            _startupError = State(initialValue: nil)
+        case .failure(let error):
+            _container = State(initialValue: nil)
+            _startupError = State(initialValue: error.localizedDescription)
+        }
     }
 
     var body: some Scene {
@@ -42,10 +47,11 @@ import SwiftData
         #endif
     }
 
-    private func openStore() {
+    private static func makeContainer() -> Result<ModelContainer, Error> {
         let schema = Schema([LocalDrug.self, LocalSchedule.self, LocalIntakeLog.self, LocalPreferences.self, LocalCaseRecord.self])
         let configuration = ModelConfiguration("ConcenterLocal", schema: schema)
         do {
+            try FileManager.default.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
             let store = try ModelContainer(for: schema, configurations: [configuration])
             let context = ModelContext(store)
             let preferences = try context.fetch(FetchDescriptor<LocalPreferences>())
@@ -55,17 +61,29 @@ import SwiftData
                 didClearLegacyPasswords = true
             }
             if didClearLegacyPasswords { try context.save() }
+            return .success(store)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func openStore() {
+        switch Self.makeContainer() {
+        case .success(let store):
             container = store
             startupError = nil
-        } catch { startupError = error.localizedDescription }
+        case .failure(let error):
+            startupError = error.localizedDescription
+        }
     }
 
     private func resetStore() {
+        let storeURL = container?.configurations.first?.url
+            ?? URL.applicationSupportDirectory.appending(path: "ConcenterLocal.store")
         syncCoordinator.detach()
         container = nil
-        let base = URL.applicationSupportDirectory
         for suffix in ["", "-wal", "-shm"] {
-            let url = base.appending(path: "ConcenterLocal.store\(suffix)")
+            let url = URL(fileURLWithPath: storeURL.path + suffix)
             do { if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) } }
             catch { startupError = "无法清除本机数据库：\(error.localizedDescription)"; return }
         }
