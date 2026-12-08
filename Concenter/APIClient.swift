@@ -556,7 +556,14 @@ enum CaseCSVImporter {
 }
 
 struct DeepSeekService {
-    static func request(prompt: String, apiKey: String, maxTokens: Int = 1200) async throws -> String {
+    static func request(
+        prompt: String,
+        apiKey: String,
+        systemPrompt: String? = nil,
+        jsonMode: Bool = false,
+        temperature: Double? = nil,
+        maxTokens: Int = 1200
+    ) async throws -> String {
         guard let url = URL(string: "https://api.deepseek.com/chat/completions"), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw APIError.server("请先填写 DeepSeek API Key")
         }
@@ -565,12 +572,27 @@ struct DeepSeekService {
         request.timeoutInterval = 60
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+
+        var messages: [[String: String]] = []
+        if let systemPrompt, !systemPrompt.isEmpty {
+            messages.append(["role": "system", "content": systemPrompt])
+        }
+        messages.append(["role": "user", "content": prompt])
+
+        var payload: [String: Any] = [
             "model": "deepseek-flash",
-            "messages": [["role": "user", "content": prompt]],
+            "messages": messages,
             "stream": false,
             "max_tokens": maxTokens
-        ])
+        ]
+        if jsonMode {
+            payload["response_format"] = ["type": "json_object"]
+        }
+        if let temperature {
+            payload["temperature"] = temperature
+        }
+
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw APIError.server("DeepSeek 未返回有效响应") }
         guard (200..<300).contains(response.statusCode) else {
@@ -590,32 +612,64 @@ struct DeepSeekService {
             throw APIError.server("请先输入或提取药物说明书中的药代动力学内容")
         }
         let clippedText = String(trimmedText.prefix(6000))
-        let prompt = """
-        你是一名临床药代动力学建模助手。请根据下面提供的药品说明书「药代动力学」文本，为该药品单次常规给药后的相对血药浓度-时间曲线生成一组平滑、合理的采样点。
 
-        要求：
-        1. 只返回严格合法的 JSON 对象，不要包含任何额外的解释文字或 Markdown 标记。
-        2. JSON 结构如下：
+        let systemPrompt = """
+        你是一个临床药代动力学（PK）数值建模引擎。你的唯一输出是一个严格合法的 JSON 对象，禁止输出任何 Markdown 代码块、注释或额外文字。
+
+        建模规范：
+        1. 依据提供的药品名称与说明书「药代动力学」文本，建立单次常规给药后的相对血药浓度-时间曲线（0 小时为给药时刻，最高浓度归一化为 100）。
+        2. 必须精准提取并还原说明书中的关键参数与形态特征：
+           - 吸收延迟（肠溶片/延迟释放）：给药后前段可维持 0 或极低浓度，随后上升。
+           - 速释制剂：按一级吸收与消除，在 Tmax 达到 100，随后按半衰期 t1/2 指数衰减。
+           - 双相/渗透泵缓释制剂（如专注达 OROS）：准确体现初峰（如 1~2 小时）、持续上升或平台期及主峰（如 6~8 小时），随后平滑下降。
+           - 双室模型：体现达峰后的较快分布相下降及随后的慢速终末消除相。
+           - 若说明书缺少部分数值，可结合该剂型常规药代规律做保守估算，并在 summary 中注明。
+        3. 采样点（points）数值约束：
+           - 共返回 20 到 36 个采样点，按 hour 严格递增。
+           - 第 1 个点必须为 {"hour": 0, "level": 0}。
+           - 所有 hour >= 0，所有 level 必须在 0 到 100 之间，且至少有一个峰值点 level 为 100。
+           - 在上升段、拐点、双峰/平台期加密采样，在消除段覆盖至约 4~5 个半衰期（或浓度降至 2 以下；一般为 24~72 小时，超长半衰期药物可延至 120~240 小时）。
+           - 所有数值字段必须为纯 JSON 数字（不要带单位或字符串）。
+        4. 输出 JSON 必须严格包含以下 4 个顶级字段：
+           - "summary": 字符串，80 字以内的中文药代曲线特征摘要
+           - "estimated_tmax_hours": 数字，主峰达峰时间（小时）
+           - "estimated_halflife_hours": 数字，终末消除半衰期（小时）
+           - "points": 对象数组，每项包含 {"hour": 数字, "level": 数字}
+        """
+
+        let userPrompt = """
+        请根据以下药品说明书「药代动力学」内容，计算该药单次给药后的相对血药浓度-时间曲线，并严格按 JSON 格式返回结果。
+
+        JSON 输出示例：
         {
-          "summary": "简短中文总结该药的吸收、释药与消除特征（如速释、双相缓释、肠溶延迟吸收、达峰与半衰期等，不超过 80 字）",
-          "estimated_tmax_hours": 1.5,
-          "estimated_halflife_hours": 6.0,
+          "summary": "双相渗透泵缓释，约1.5小时出现初峰，6.8小时达主峰，终末半衰期约3.5小时。",
+          "estimated_tmax_hours": 6.8,
+          "estimated_halflife_hours": 3.5,
           "points": [
             {"hour": 0, "level": 0},
-            {"hour": 0.5, "level": 45},
-            {"hour": 1.5, "level": 100}
+            {"hour": 0.5, "level": 28},
+            {"hour": 1.5, "level": 62},
+            {"hour": 3.0, "level": 68},
+            {"hour": 6.8, "level": 100},
+            {"hour": 10.0, "level": 65},
+            {"hour": 14.0, "level": 30},
+            {"hour": 24.0, "level": 4}
           ]
         }
-        3. points 数组中包含 16 到 36 个按 hour 严格递增的采样点，从 hour = 0 开始，一直覆盖到相对浓度衰减至接近 0（通常覆盖 3~5 个半衰期或 24~72 小时，长半衰期药物可适当延长）。
-        4. level 为 0 到 100 之间的相对浓度，其中最高峰值为 100，不能出现负数。
-        5. 务必体现说明书中提到的特殊释药特征（如双峰、缓释平台期、肠溶延迟起效、双室分布相与消除相等）；若某项参数说明书未明确给出，可根据同剂型常规药代特征做保守估算并在 summary 中简要说明。
 
         药品名称：\(drugName)
         说明书药代动力学原文：
         \(clippedText)
         """
 
-        let raw = try await request(prompt: prompt, apiKey: apiKey, maxTokens: 2000)
+        let raw = try await request(
+            prompt: userPrompt,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            jsonMode: true,
+            temperature: 0.2,
+            maxTokens: 2000
+        )
         return try parsePKCurveResponse(raw, sourceExcerpt: clippedText)
     }
 
@@ -625,7 +679,7 @@ struct DeepSeekService {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw APIError.server("DeepSeek 返回的数据不是有效 JSON，请重试。")
         }
-        guard let rawPoints = object["points"] as? [[String: Any]], rawPoints.count >= 3 else {
+        guard let rawPoints = (object["points"] ?? object["curve"] ?? object["data"]) as? [[String: Any]], rawPoints.count >= 3 else {
             throw APIError.server("DeepSeek 未返回足够的曲线采样点，请补充更完整的药代动力学文本后重试。")
         }
 
@@ -637,8 +691,8 @@ struct DeepSeekService {
         }
 
         let points: [CustomPKCurvePoint] = rawPoints.compactMap { item in
-            guard let hour = doubleValue(item["hour"]),
-                  let level = doubleValue(item["level"]),
+            guard let hour = doubleValue(item["hour"] ?? item["time"] ?? item["t"]),
+                  let level = doubleValue(item["level"] ?? item["concentration"] ?? item["value"] ?? item["c"]),
                   hour.isFinite, level.isFinite, hour >= 0, level >= 0 else { return nil }
             return CustomPKCurvePoint(hour: hour, level: level)
         }
