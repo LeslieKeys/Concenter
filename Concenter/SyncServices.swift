@@ -121,15 +121,19 @@ enum WebDAVSyncService {
             let local = try await makePackage(context: context)
             let remote: SyncPackage?
             let remoteETag: String?
+            let remoteLastModified: String?
             do {
                 let result = try await requestWithResponse(url: endpoint, method: "GET", username: config.username, password: config.password)
                 remote = try JSONDecoder.sync.decode(SyncPackage.self, from: result.data)
                 let rawETag = result.response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
                 remoteETag = (rawETag?.isEmpty == false) ? rawETag : nil
+                let rawLastModified = result.response.value(forHTTPHeaderField: "Last-Modified")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                remoteLastModified = (rawLastModified?.isEmpty == false) ? rawLastModified : nil
             } catch let error as SyncError {
                 if case .notFound = error {
                     remote = nil
                     remoteETag = nil
+                    remoteLastModified = nil
                 } else { throw error }
             }
 
@@ -140,6 +144,8 @@ enum WebDAVSyncService {
                 putHeaders["If-None-Match"] = "*"
             } else if let remoteETag {
                 putHeaders["If-Match"] = remoteETag
+            } else if let remoteLastModified {
+                putHeaders["If-Unmodified-Since"] = remoteLastModified
             }
 
             do {
@@ -165,7 +171,11 @@ enum WebDAVSyncService {
                 context.rollback()
                 throw error
             }
-            return merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
+            let timestamp = merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
+            if remote != nil && remoteETag == nil && remoteLastModified == nil {
+                return "\(timestamp)（服务器未返回 ETag/Last-Modified，未启用并发校验）"
+            }
+            return timestamp
         }
         throw SyncError.message("WebDAV 同步冲突重试次数已达上限，请稍后再试。")
     }
@@ -625,6 +635,7 @@ enum CredentialLoadResult: Equatable {
     case loaded(String)
     case notFound
     case locked
+    case error(OSStatus)
 }
 
 enum CredentialVault {
@@ -640,13 +651,19 @@ enum CredentialVault {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.leslie.concenter.webdav", kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecSuccess, let data = result as? Data {
-            return .loaded(String(data: data, encoding: .utf8) ?? "")
+        if status == errSecSuccess {
+            guard let data = result as? Data, let text = String(data: data, encoding: .utf8) else {
+                return .error(errSecDecode)
+            }
+            return .loaded(text)
+        }
+        if status == errSecItemNotFound {
+            return .notFound
         }
         if status == errSecInteractionNotAllowed {
             return .locked
         }
-        return .notFound
+        return .error(status)
     }
 
     static func load(account: String) -> String {
@@ -753,7 +770,21 @@ enum WebDAVAutoSyncSchedule {
         }
         let account = item.webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines) + "|" +
             item.webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        let password = CredentialVault.load(account: account)
+        let password: String
+        switch CredentialVault.loadResult(account: account) {
+        case .loaded(let value):
+            password = value
+        case .notFound:
+            password = ""
+        case .locked:
+            lastError = "设备锁定时无法读取钥匙串密码，请解锁后再试"
+            statusMessage = lastError
+            return
+        case .error(let status):
+            lastError = "读取系统钥匙串中的 WebDAV 密码失败（错误码：\(status)）"
+            statusMessage = lastError
+            return
+        }
 
         isSyncing = true
         defer {
@@ -856,12 +887,14 @@ enum WebDAVAutoSyncSchedule {
         case .notFound:
             password = ""
         case .locked:
-            if automatic {
-                // Device is locked in background; retry once unlocked and active.
-                statusMessage = "设备锁定时无法读取钥匙串密码，解锁后将自动重试"
-                return
-            }
-            password = ""
+            lastError = automatic ? nil : "设备锁定时无法读取钥匙串密码，请解锁后再试"
+            statusMessage = automatic ? "设备锁定时无法读取钥匙串密码，解锁后将自动重试" : lastError
+            return
+        case .error(let status):
+            if automatic { lastFailedAutoSyncAttemptAt = .now }
+            lastError = "读取系统钥匙串中的 WebDAV 密码失败（错误码：\(status)）"
+            statusMessage = automatic ? "自动同步失败：\(lastError!)" : lastError
+            return
         }
 
         isSyncing = true

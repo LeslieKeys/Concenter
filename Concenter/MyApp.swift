@@ -55,12 +55,18 @@ import SwiftData
             let store = try ModelContainer(for: schema, configurations: [configuration])
             let context = ModelContext(store)
             let preferences = try context.fetch(FetchDescriptor<LocalPreferences>())
-            var didClearLegacyPasswords = false
-            for item in preferences where !item.webDAVPassword.isEmpty {
-                item.webDAVPassword = ""
-                didClearLegacyPasswords = true
+            var didMigrate = false
+            for item in preferences {
+                if !item.webDAVPassword.isEmpty {
+                    item.webDAVPassword = ""
+                    didMigrate = true
+                }
+                if item.notificationsUpdatedAt == nil {
+                    item.notificationsUpdatedAt = item.updatedAt
+                    didMigrate = true
+                }
             }
-            if didClearLegacyPasswords { try context.save() }
+            if didMigrate { try context.save() }
             return .success(store)
         } catch {
             return .failure(error)

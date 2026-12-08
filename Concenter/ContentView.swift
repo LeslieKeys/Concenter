@@ -1360,6 +1360,7 @@ struct SyncSettingsView: View {
                     get: { preference?.drugInteractionCheckEnabled ?? true },
                     set: { enabled in
                         let item = preference ?? LocalPreferences()
+                        if item.notificationsUpdatedAt == nil { item.notificationsUpdatedAt = item.updatedAt }
                         item.drugInteractionCheckEnabled = enabled
                         item.updatedAt = .now
                         if preference == nil { modelContext.insert(item) }
@@ -1393,7 +1394,7 @@ struct SyncSettingsView: View {
                             saveAutoSyncSettings(enabled: webDAVAutoSyncEnabled, time: newTime)
                         }
                     if let next = syncCoordinator.nextAutoSyncDate {
-                        LabeledContent("下次自动同步", value: next.formatted(date: .abbreviated, time: .shortened))
+                        LabeledContent("最早自动同步", value: next.formatted(date: .abbreviated, time: .shortened))
                     }
                 }
                 Text(hasSavedWebDAVConfig
@@ -1469,6 +1470,7 @@ struct SyncSettingsView: View {
             remotePath = cleanedPath
             try CredentialVault.save(webDAVPassword, account: credentialAccount)
             let item = preference ?? LocalPreferences()
+            if item.notificationsUpdatedAt == nil { item.notificationsUpdatedAt = item.updatedAt }
             item.webDAVURL = webDAVURL
             item.webDAVUsername = webDAVUsername
             item.webDAVRemotePath = cleanedPath
@@ -1490,6 +1492,7 @@ struct SyncSettingsView: View {
     private func saveAutoSyncSettings(enabled: Bool, time: Date) {
         do {
             let item = preference ?? LocalPreferences()
+            if item.notificationsUpdatedAt == nil { item.notificationsUpdatedAt = item.updatedAt }
             let components = Calendar.current.dateComponents([.hour, .minute], from: time)
             item.webDAVAutoSyncEnabled = enabled && WebDAVAutoSyncSchedule.isConfigured(item)
             item.webDAVAutoSyncTime = WebDAVAutoSyncSchedule.formatTime(
