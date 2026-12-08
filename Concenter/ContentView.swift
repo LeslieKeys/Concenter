@@ -609,55 +609,21 @@ struct ScheduleActionsView: View {
     }
 }
 
-private enum CurveWindowMode: String, CaseIterable, Identifiable {
-    case aroundNow
-    case past
-    case future
-
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .aroundNow: "前后各 n 小时"
-        case .past: "最近 n 小时"
-        case .future: "未来 n 小时"
-        }
-    }
-
-    func bounds(hours: Double) -> (start: Double, end: Double) {
-        switch self {
-        case .aroundNow: (-hours, hours)
-        case .past: (-hours, 0)
-        case .future: (0, hours)
-        }
-    }
-
-    func summary(hours: Int) -> String {
-        switch self {
-        case .aroundNow: "当前时间前后各 \(hours) 小时"
-        case .past: "最近 \(hours) 小时内"
-        case .future: "未来 \(hours) 小时内"
-        }
-    }
-}
-
 struct ConcentrationView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     @Query private var intakeLogs: [LocalIntakeLog]
     @Query private var schedules: [LocalSchedule]
     @AppStorage("concentrationWindowHours") private var windowHours = 24.0
-    @AppStorage("concentrationWindowMode") private var windowModeRaw = CurveWindowMode.aroundNow.rawValue
     @State private var selectedDrugID: Int?
-    @State private var customHoursText = ""
     @State private var selectedCurveHour: Double?
     @State private var error: String?
 
-    private let quickHourPresets = [6, 12, 24, 48, 72, 168]
-    private var windowMode: CurveWindowMode {
-        CurveWindowMode(rawValue: windowModeRaw) ?? .aroundNow
+    private var clampedHours: Double { min(max(windowHours.rounded(), 6), 24) }
+    private var windowBounds: (start: Double, end: Double) {
+        let half = clampedHours / 2
+        return (-half, half)
     }
-    private var clampedHours: Double { min(max(windowHours.rounded(), 1), 720) }
-    private var windowBounds: (start: Double, end: Double) { windowMode.bounds(hours: clampedHours) }
 
     private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
     private var selectedDrug: Drug? { drugs.first { $0.id == selectedDrugID } ?? drugs.first }
@@ -698,11 +664,31 @@ struct ConcentrationView: View {
         return (result.points, result.count, warnings.isEmpty ? nil : warnings.joined(separator: "\n"))
     }
 
+    private func clickablePoints(from points: [(hour: Double, level: Double)], bounds: (start: Double, end: Double)) -> [(hour: Double, level: Double)] {
+        guard !points.isEmpty else { return [] }
+        let step: Double = clampedHours <= 12 ? 0.5 : 1.0
+        var targets: [Double] = [0]
+        var offset = step
+        while offset <= bounds.end + 0.0001 {
+            targets.append(offset)
+            targets.append(-offset)
+            offset += step
+        }
+        var matched: [(hour: Double, level: Double)] = []
+        for target in targets.sorted() where target >= bounds.start - 0.0001 && target <= bounds.end + 0.0001 {
+            guard let nearest = points.min(by: { abs($0.hour - target) < abs($1.hour - target) }) else { continue }
+            if !matched.contains(where: { abs($0.hour - nearest.hour) < 0.0001 }) {
+                matched.append(nearest)
+            }
+        }
+        return matched
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
         let result = curve(at: timeline.date)
         let bounds = windowBounds
-        let activeHours = Int(clampedHours)
+        let halfText = (clampedHours / 2).formatted(.number.precision(.fractionLength(0...1)))
         List {
             Section("药代动力学模拟") {
                 if drugs.isEmpty { ContentUnavailableView("暂无曲线数据", systemImage: "chart.xyaxis.line", description: Text("药品需要同时包含达峰时间与半衰期")) }
@@ -710,65 +696,42 @@ struct ConcentrationView: View {
                     Picker("药品", selection: Binding(get: { selectedDrug?.id }, set: { selectedDrugID = $0 })) {
                         ForEach(drugs) { drug in Text(drug.displayName).tag(Optional(drug.id)) }
                     }
-                    Picker("时间范围", selection: $windowModeRaw) {
-                        ForEach(CurveWindowMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
+                    Stepper(value: Binding(
+                        get: { clampedHours },
+                        set: { newValue in
+                            windowHours = min(max(newValue.rounded(), 6), 24)
+                            selectedCurveHour = nil
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: windowModeRaw) { _, _ in selectedCurveHour = nil }
-                    HStack(spacing: 10) {
-                        Text("自定义小时数 (n)")
-                        Spacer()
-                        TextField("小时", text: $customHoursText)
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 72)
-                            #if os(iOS) || os(visionOS)
-                            .keyboardType(.numberPad)
-                            #endif
-                            .onSubmit { applyCustomHours() }
-                        Text("小时").foregroundStyle(.secondary)
-                        Button("应用") { applyCustomHours() }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                    }
-                    Stepper(value: $windowHours, in: 1...720, step: 1) {
-                        LabeledContent("当前显示", value: windowMode.summary(hours: activeHours))
-                    }
-                    .onChange(of: windowHours) { _, newValue in
-                        customHoursText = String(Int(min(max(newValue.rounded(), 1), 720)))
-                        selectedCurveHour = nil
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(quickHourPresets, id: \.self) { hours in
-                                Button("\(hours)小时") {
-                                    windowHours = Double(hours)
-                                    customHoursText = String(hours)
-                                    selectedCurveHour = nil
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(activeHours == hours ? .teal : .secondary)
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(.vertical, 2)
+                    ), in: 6...24, step: 1) {
+                        LabeledContent("显示时长", value: "\(Int(clampedHours)) 小时（前后各 \(halfText) 小时）")
                     }
                     if let warning = result.warning { Text(warning).foregroundStyle(.orange) }
                      if !result.points.isEmpty {
+                         let samplePoints = clickablePoints(from: result.points, bounds: bounds)
                          let selectedPoint = selectedCurveHour.flatMap { target in
-                             result.points.min(by: { abs($0.hour - target) < abs($1.hour - target) })
+                             samplePoints.min(by: { abs($0.hour - target) < abs($1.hour - target) })
+                                 ?? result.points.min(by: { abs($0.hour - target) < abs($1.hour - target) })
                          }
-                         Chart(result.points, id: \.hour) { point in
-                            let date = timeline.date.addingTimeInterval(point.hour * 3600)
-                            AreaMark(x: .value("时间", date), y: .value("相对浓度", point.level)).foregroundStyle(.teal.opacity(0.15))
-                            LineMark(x: .value("时间", date), y: .value("相对浓度", point.level)).foregroundStyle(.teal).interpolationMethod(.linear)
-                            if let selectedPoint, abs(point.hour - selectedPoint.hour) < 0.0001 {
-                                RuleMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedPoint.hour * 3600)))
-                                    .foregroundStyle(.secondary)
-                                PointMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedPoint.hour * 3600)), y: .value("相对浓度", selectedPoint.level))
-                                    .foregroundStyle(.orange)
-                            }
+                         Chart {
+                             ForEach(result.points, id: \.hour) { point in
+                                 let date = timeline.date.addingTimeInterval(point.hour * 3600)
+                                 AreaMark(x: .value("时间", date), y: .value("相对浓度", point.level))
+                                     .foregroundStyle(.teal.opacity(0.15))
+                                 LineMark(x: .value("时间", date), y: .value("相对浓度", point.level))
+                                     .foregroundStyle(.teal)
+                                     .interpolationMethod(.linear)
+                             }
+                             ForEach(samplePoints, id: \.hour) { point in
+                                 let date = timeline.date.addingTimeInterval(point.hour * 3600)
+                                 let isSelected = selectedPoint.map { abs($0.hour - point.hour) < 0.0001 } ?? false
+                                 PointMark(x: .value("时间", date), y: .value("相对浓度", point.level))
+                                     .foregroundStyle(isSelected ? .orange : .teal)
+                                     .symbolSize(isSelected ? 64 : 26)
+                             }
+                             if let selectedPoint {
+                                 RuleMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedPoint.hour * 3600)))
+                                     .foregroundStyle(.secondary)
+                             }
                          }
                         .chartXScale(domain: timeline.date.addingTimeInterval(bounds.start * 3600)...timeline.date.addingTimeInterval(bounds.end * 3600))
                         .chartXAxisLabel("时间（随当前时间滚动）")
@@ -778,7 +741,11 @@ struct ConcentrationView: View {
                             set: { date in
                                 guard let date else { selectedCurveHour = nil; return }
                                 let hour = date.timeIntervalSince(timeline.date) / 3600
-                                selectedCurveHour = min(max((hour * 2).rounded() / 2, bounds.start), bounds.end)
+                                if let nearest = samplePoints.min(by: { abs($0.hour - hour) < abs($1.hour - hour) }) {
+                                    selectedCurveHour = nearest.hour
+                                } else {
+                                    selectedCurveHour = min(max(hour, bounds.start), bounds.end)
+                                }
                             }
                         ))
                         .frame(height: 260)
@@ -787,7 +754,7 @@ struct ConcentrationView: View {
                             LabeledContent("所选时间", value: selectedDate.formatted(date: .abbreviated, time: .shortened))
                             LabeledContent("该点相对浓度", value: selectedPoint.level.formatted(.number.precision(.fractionLength(2))))
                         } else {
-                            Text("点击曲线查看浓度；支持自定义 1–720 小时范围。")
+                            Text("点击曲线上的圆点查看该时刻相对浓度。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
@@ -805,21 +772,9 @@ struct ConcentrationView: View {
         .nativeGroupedListStyle()
         .navigationTitle("浓度曲线")
         .onAppear {
-            customHoursText = String(Int(clampedHours))
+            windowHours = clampedHours
         }
         }
-    }
-
-    private func applyCustomHours() {
-        let trimmed = customHoursText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = Double(trimmed), parsed.isFinite else {
-            customHoursText = String(Int(clampedHours))
-            return
-        }
-        let clamped = min(max(parsed.rounded(), 1), 720)
-        windowHours = clamped
-        customHoursText = String(Int(clamped))
-        selectedCurveHour = nil
     }
 }
 
