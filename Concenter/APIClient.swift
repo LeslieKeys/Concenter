@@ -81,8 +81,49 @@ enum SpreadsheetDrugImporter {
     static func importXLSX(_ data: Data, into context: ModelContext) throws -> Int {
         let extractor = XLSXExtractor(data: data)
         let rows = try extractor.rows()
-        guard let headers = rows.first, headers.count >= 6 else { throw APIError.server("工作簿至少需要名称、商品名、剂型、规格、半衰期、达峰时间六列") }
+        guard let headers = rows.first, !headers.isEmpty else {
+            throw APIError.server("工作簿没有表头或可导入的数据")
+        }
         guard rows.count > 1 else { return 0 }
+        func normalizeHeader(_ header: String) -> String {
+            header.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "_", with: "")
+                .replacingOccurrences(of: "-", with: "")
+                .replacingOccurrences(of: "（", with: "(")
+                .replacingOccurrences(of: "）", with: ")")
+        }
+        let normalizedHeaders = headers.map(normalizeHeader)
+        func columnIndex(_ hints: [String], fallback: Int?) -> Int? {
+            for hint in hints {
+                let target = normalizeHeader(hint)
+                if let exact = normalizedHeaders.firstIndex(of: target) { return exact }
+            }
+            for hint in hints {
+                let target = normalizeHeader(hint)
+                if let partial = normalizedHeaders.firstIndex(where: { $0.contains(target) }) { return partial }
+            }
+            if let fallback, headers.count >= 6, fallback < headers.count { return fallback }
+            return nil
+        }
+
+        let nameCol = columnIndex(["通用名称", "产品名称", "药品名称", "名称", "name", "genericname", "drugname"], fallback: 0)
+        guard let nameCol else {
+            throw APIError.server("工作簿缺少“通用名称”或“名称”列")
+        }
+        let tradeCol = columnIndex(["商品名", "tradename", "brandname"], fallback: 1)
+        let formCol = columnIndex(["剂型", "dosageform", "form"], fallback: 2)
+        let specCol = columnIndex(["规格", "specification", "strength"], fallback: 3)
+        let halfCol = columnIndex(["半衰期(小时)", "半衰期", "halflife", "halflifehours"], fallback: 4)
+        let peakCol = columnIndex(["达峰时间(小时)", "达峰时间", "达峰", "最高疗效", "tmax", "tmaxhours", "timetopeak"], fallback: 5)
+        let approvalCol = columnIndex(["批准文号", "approvalnumber", "approvalno"], fallback: nil)
+        let companyCNCol = columnIndex(["生产厂商", "公司名称中文", "生产企业", "manufacturer", "companycn"], fallback: nil)
+        let companyENCol = columnIndex(["生产厂商(英文)", "生产厂商英文", "公司名称英文", "companyen"], fallback: nil)
+        let mahCNCol = columnIndex(["上市许可持有人", "上市许可持有人中文", "持有人", "许可持有人", "mahcn"], fallback: nil)
+        let mahENCol = columnIndex(["上市许可持有人(英文)", "上市许可持有人英文", "持有人英文", "mahen"], fallback: nil)
+        let codeCol = columnIndex(["药品编码", "溯源编码", "drugcode", "编码"], fallback: nil)
+        let remarkCol = columnIndex(["编码备注", "drugcoderemark", "coderemark"], fallback: nil)
+
         var inserted = 0
         let existing = try context.fetch(FetchDescriptor<LocalDrug>())
         var importedByKey: [String: LocalDrug] = [:]
@@ -96,13 +137,15 @@ enum SpreadsheetDrugImporter {
             if seenExistingByKey[key] == nil { seenExistingByKey[key] = drug }
         }
         for cells in rows.dropFirst() {
-            func cell(_ index: Int) -> String? {
-                guard cells.indices.contains(index) else { return nil }
+            func cell(_ index: Int?) -> String? {
+                guard let index, cells.indices.contains(index) else { return nil }
                 let value = cells[index].trimmingCharacters(in: .whitespacesAndNewlines)
                 return value.isEmpty ? nil : value
             }
-            guard let name = cell(0) else { continue }
-            let trade = cell(1), form = cell(2), specification = cell(3)
+            guard let name = cell(nameCol) else { continue }
+            let trade = cell(tradeCol), form = cell(formCol), specification = cell(specCol)
+            let approval = cell(approvalCol), companyCN = cell(companyCNCol), companyEN = cell(companyENCol)
+            let mahCN = cell(mahCNCol), mahEN = cell(mahENCol), drugCode = cell(codeCol), remark = cell(remarkCol)
             func hours(_ value: String?) -> Double? {
                 guard let value else { return nil }
                 let normalized = value.replacingOccurrences(of: ",", with: ".")
@@ -114,19 +157,30 @@ enum SpreadsheetDrugImporter {
                 if suffix.contains("天") || suffix.contains("day") { return number * 24 }
                 return number
             }
-            let half = hours(cell(4)), peak = hours(cell(5))
+            let half = hours(cell(halfCol)), peak = hours(cell(peakCol))
             let key = drugKey(name, trade)
             let match = importedByKey[key] ?? seenExistingByKey[key]
             if let match {
+                if match.approvalNumber == nil { match.approvalNumber = approval }
+                if match.companyCN == nil { match.companyCN = companyCN }
+                if match.companyEN == nil { match.companyEN = companyEN }
+                if match.mahCN == nil { match.mahCN = mahCN }
+                if match.mahEN == nil { match.mahEN = mahEN }
                 if match.dosageForm == nil { match.dosageForm = form }
                 if match.specification == nil { match.specification = specification }
+                if match.drugCode == nil { match.drugCode = drugCode }
+                if match.drugCodeRemark == nil { match.drugCodeRemark = remark }
                 if match.halflifeHours == nil { match.halflifeHours = half }
                 if match.tmaxHours == nil { match.tmaxHours = peak }
                 match.updatedAt = .now
                 importedByKey[key] = match
             } else {
-                let drug = LocalDrug(name: name, tradeName: trade, dosageForm: form, specification: specification,
-                                     halflifeHours: half, tmaxHours: peak)
+                let drug = LocalDrug(
+                    name: name, tradeName: trade, approvalNumber: approval,
+                    companyCN: companyCN, companyEN: companyEN, mahCN: mahCN, mahEN: mahEN,
+                    dosageForm: form, specification: specification, drugCode: drugCode,
+                    drugCodeRemark: remark, halflifeHours: half, tmaxHours: peak
+                )
                 context.insert(drug)
                 importedByKey[key] = drug
             }
@@ -347,6 +401,15 @@ enum CaseCSVImporter {
             throw APIError.server("无法读取病例 CSV 编码")
         }
         let rows = CSVDrugImporter.parse(text.replacingOccurrences(of: "\u{FEFF}", with: ""))
+        return try importRows(rows, sourceLabel: "病例 CSV", into: context)
+    }
+
+    static func importXLSX(_ data: Data, into context: ModelContext) throws -> Int {
+        let rows = try XLSXExtractor(data: data).rows()
+        return try importRows(rows, sourceLabel: "病例 XLSX", into: context)
+    }
+
+    private static func importRows(_ rows: [[String]], sourceLabel: String, into context: ModelContext) throws -> Int {
         guard let headers = rows.first, rows.count > 1 else { throw APIError.server("病例文件没有数据行") }
         func normalize(_ value: String) -> String {
             value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -361,24 +424,48 @@ enum CaseCSVImporter {
             return nil
         }
         let indexes = [index(["日期", "就诊日期"]), index(["时间", "就诊时间"]), index(["科室"]), index(["主诉"]), index(["诊断"]), index(["配药名录", "处方", "药品"]), index(["医院名称", "医院"]), index(["医师", "医生"])]
-        let records = try rows.dropFirst().map { row -> LocalCaseRecord in
+        let nonEmptyRows = rows.dropFirst().filter { row in
+            row.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+        let records = try nonEmptyRows.map { row -> LocalCaseRecord in
             func value(_ i: Int) -> String { guard let column = indexes[i], row.indices.contains(column) else { return "" }; return row[column].trimmingCharacters(in: .whitespacesAndNewlines) }
             guard let date = parseDate(value(0)) else {
-                throw APIError.server("病例 CSV 日期无效或缺失：\(value(0).isEmpty ? "空日期" : value(0))。未保存本次导入，请检查日期格式。")
+                throw APIError.server("\(sourceLabel) 日期无效或缺失：\(value(0).isEmpty ? "空日期" : value(0))。未保存本次导入，请检查日期格式（如 2026-12-08）。")
             }
-            return LocalCaseRecord(date: date, time: value(1), department: value(2), chiefComplaint: value(3), diagnosis: value(4), prescriptions: value(5), hospital: value(6), physician: value(7))
+            return LocalCaseRecord(date: date, time: parseTime(value(1)), department: value(2), chiefComplaint: value(3), diagnosis: value(4), prescriptions: value(5), hospital: value(6), physician: value(7))
         }
         records.forEach(context.insert)
         do { try context.save() }
         catch { context.rollback(); throw error }
         return records.count
     }
+
+    private static func parseTime(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let fraction = Double(trimmed), fraction >= 0, fraction < 1 {
+            let totalMinutes = Int((fraction * 24 * 60).rounded())
+            return String(format: "%02d:%02d", (totalMinutes / 60) % 24, totalMinutes % 60)
+        }
+        return trimmed
+    }
+
     private static func parseDate(_ value: String) -> Date? {
-        for format in ["yyyy-MM-dd", "yyyy/MM/dd", "yyyy年M月d日", "MM/dd/yyyy"] {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        for format in ["yyyy-MM-dd", "yyyy/MM/dd", "yyyy-M-d", "yyyy/M/d", "yyyy年M月d日", "MM/dd/yyyy"] {
             let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN"); formatter.timeZone = .current
             formatter.isLenient = false
             formatter.dateFormat = format
-            if let date = formatter.date(from: value), formatter.string(from: date) == value { return date }
+            if let date = formatter.date(from: trimmed) { return date }
+        }
+        // Excel serial date (days since 1899-12-30)
+        if let serial = Double(trimmed), serial >= 20000, serial <= 100000 {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            if let base = calendar.date(from: DateComponents(year: 1899, month: 12, day: 30)) {
+                return calendar.date(byAdding: .day, value: Int(serial.rounded(.down)), to: base)
+            }
         }
         return nil
     }

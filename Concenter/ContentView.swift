@@ -2,19 +2,49 @@ import SwiftUI
 import Charts
 import UniformTypeIdentifiers
 import SwiftData
+import PDFKit
+import UserNotifications
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.modelContext) private var modelContext
     @Environment(WebDAVSyncCoordinator.self) private var syncCoordinator
+    @AppStorage("concenter.hasCompletedOnboarding") private var hasCompletedOnboarding = false
+    @AppStorage("concenter.hasRequestedInitialPermissions") private var hasRequestedInitialPermissions = false
     @State private var selection = AppSection.calendar
     @State private var interactionCoordinator = DrugInteractionCoordinator()
     @State private var reminderError: String?
+    @State private var showingOnboarding = false
 
     var body: some View {
         mainInterface
         .environment(interactionCoordinator)
         .tint(Color.accentColor)
+        .task {
+            if !hasRequestedInitialPermissions {
+                hasRequestedInitialPermissions = true
+                await InitialPermissionService.requestInitialPermissions()
+            }
+            if !hasCompletedOnboarding {
+                showingOnboarding = true
+            }
+        }
+        #if os(iOS) || os(visionOS)
+        .fullScreenCover(isPresented: $showingOnboarding) {
+            OnboardingView {
+                hasCompletedOnboarding = true
+                showingOnboarding = false
+            }
+        }
+        #else
+        .sheet(isPresented: $showingOnboarding) {
+            OnboardingView {
+                hasCompletedOnboarding = true
+                showingOnboarding = false
+            }
+            .frame(minWidth: 520, minHeight: 620)
+        }
+        #endif
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task {
@@ -1195,6 +1225,7 @@ struct DrugLibraryView: View {
     @State private var search = ""
     @State private var selectedDrug: Drug?
     @State private var showingImport = false
+    @State private var showingBatchPDFImport = false
     @State private var showingAdd = false
     @State private var error: String?
     private var drugs: [Drug] {
@@ -1222,9 +1253,11 @@ struct DrugLibraryView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { showingAdd = true } label: { Image(systemName: "plus") }.help("添加药品")
                 Button { showingImport = true } label: { Image(systemName: "square.and.arrow.down") }.help("导入药品 CSV 或工作簿")
+                Button { showingBatchPDFImport = true } label: { Image(systemName: "doc.on.doc") }.help("批量导入说明书 PDF")
             }
         }
         .sheet(isPresented: $showingImport) { DrugImporterView { } }
+        .sheet(isPresented: $showingBatchPDFImport) { BatchInstructionImportView() }
         .sheet(isPresented: $showingAdd) {
             AddDrugView { drug in
                 let coordinator = interactionCoordinator
@@ -1267,10 +1300,16 @@ struct DrugDetailView: View {
     var onChange: () -> Void
     @State private var showingEditor = false
     @State private var showingCustomCurve = false
+    @State private var showingPDFViewer = false
     @State private var showingPDFPicker = false
     @State private var showingDeleteConfirmation = false
     @State private var error: String?
     @State private var isUploading = false
+
+    private var availablePDFURL: URL? {
+        guard let path = drug.instructionPDFURL, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
 
     var body: some View {
         NavigationStack {
@@ -1286,12 +1325,15 @@ struct DrugDetailView: View {
                     detail("达峰时间", drug.tmaxHours.map { "\($0) 小时" })
                     detail("半衰期", drug.halflifeHours.map { "\($0) 小时" })
                     detail("曲线模型", drug.customCurve != nil ? "DeepSeek 定制曲线" : "标准单室模型")
-                    detail("说明书", drug.instructionPDFURL == nil ? "未上传" : "已上传")
+                    detail("说明书", availablePDFURL == nil ? "未上传" : "已上传")
                 }
                 Section {
+                    if availablePDFURL != nil {
+                        Button("查看说明书 PDF", systemImage: "doc.richtext") { showingPDFViewer = true }
+                    }
                     Button("编辑药品", systemImage: "pencil") { showingEditor = true }
                     Button("定制药物曲线（DeepSeek）", systemImage: "waveform.path.ecg") { showingCustomCurve = true }
-                    Button("导入说明书 PDF", systemImage: "doc.badge.plus") { showingPDFPicker = true }
+                    Button(availablePDFURL == nil ? "导入说明书 PDF" : "替换说明书 PDF", systemImage: "doc.badge.plus") { showingPDFPicker = true }
                         .disabled(isUploading)
                     Button("删除药品", systemImage: "trash", role: .destructive) { showingDeleteConfirmation = true }
                 }
@@ -1299,6 +1341,11 @@ struct DrugDetailView: View {
             }
             .navigationTitle("药品详情")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+        .sheet(isPresented: $showingPDFViewer) {
+            if let pdfURL = availablePDFURL {
+                InstructionPDFViewer(title: "\(drug.displayName) 说明书", fileURL: pdfURL)
+            }
         }
         .sheet(isPresented: $showingCustomCurve) {
             CustomCurveEditorView(drug: drug) { updated in
@@ -1777,21 +1824,26 @@ struct CaseRecordsView: View {
         }.navigationTitle("就诊病例")
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button { showingImport = true } label: { Label("导入 CSV", systemImage: "square.and.arrow.down") }
+                    Button { showingImport = true } label: { Label("导入 CSV / XLSX", systemImage: "square.and.arrow.down") }
                     Button { showingAdd = true } label: { Label("添加病例", systemImage: "plus") }
                 }
             }
             .sheet(isPresented: $showingAdd) { CaseEditorView { } }
-            .fileImporter(isPresented: $showingImport, allowedContentTypes: [.commaSeparatedText, .plainText], allowsMultipleSelection: false, onCompletion: importCases)
+            .fileImporter(isPresented: $showingImport, allowedContentTypes: [.commaSeparatedText, .plainText, UTType(filenameExtension: "xlsx") ?? .data], allowsMultipleSelection: false, onCompletion: importCases)
     }
 
     private func importCases(_ result: Result<[URL], Error>) {
         do {
-            guard let url = try result.get().first else { throw APIError.server("未选择病例 CSV 文件") }
+            guard let url = try result.get().first else { throw APIError.server("未选择病例导入文件") }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: url)
-            let count = try CaseCSVImporter.importCSV(data, into: modelContext)
+            let count: Int
+            if url.pathExtension.lowercased() == "xlsx" {
+                count = try CaseCSVImporter.importXLSX(data, into: modelContext)
+            } else {
+                count = try CaseCSVImporter.importCSV(data, into: modelContext)
+            }
             importStatus = "已导入 \(count) 条病例"
             error = nil
         } catch { self.error = error.localizedDescription }
@@ -1846,6 +1898,8 @@ struct CaseEditorView: View {
 }
 
 struct ProfileView: View {
+    @State private var showingOnboarding = false
+
     var body: some View {
         List {
             Section("偏好设置") {
@@ -1871,6 +1925,11 @@ struct ProfileView: View {
                 }
             }
             Section("Concenter") {
+                Button {
+                    showingOnboarding = true
+                } label: {
+                    Label("新手引导与初始设置", systemImage: "sparkles")
+                }
                 NavigationLink {
                     AboutView()
                 } label: {
@@ -1880,6 +1939,14 @@ struct ProfileView: View {
         }
         .nativeGroupedListStyle()
         .navigationTitle("我的")
+        .sheet(isPresented: $showingOnboarding) {
+            OnboardingView {
+                showingOnboarding = false
+            }
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 620)
+            #endif
+        }
     }
 }
 
@@ -2261,6 +2328,616 @@ struct AboutView: View {
     }
 }
 
+enum InitialPermissionService {
+    static func requestInitialPermissions() async {
+        _ = await ReminderService.requestPermission()
+        await triggerNetworkPermissionPrompt()
+    }
+
+    static func triggerNetworkPermissionPrompt() async {
+        guard let url = URL(string: "https://captive.apple.com/hotspot-detect.html") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 5
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        _ = try? await URLSession.shared.data(for: request)
+    }
+
+    static func notificationStatusDescription() async -> String {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral: return "已开启"
+        case .denied: return "已拒绝（可在系统设置中开启）"
+        case .notDetermined: return "未请求"
+        @unknown default: return "未知"
+        }
+    }
+}
+
+#if os(macOS)
+private struct PDFKitRepresentedView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.document = PDFDocument(url: url)
+        return view
+    }
+
+    func updateNSView(_ nsView: PDFView, context: Context) {
+        if nsView.document?.documentURL != url {
+            nsView.document = PDFDocument(url: url)
+        }
+    }
+}
+#else
+private struct PDFKitRepresentedView: UIViewRepresentable {
+    let url: URL
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.document = PDFDocument(url: url)
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document?.documentURL != url {
+            uiView.document = PDFDocument(url: url)
+        }
+    }
+}
+#endif
+
+struct InstructionPDFViewer: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let fileURL: URL
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    PDFKitRepresentedView(url: fileURL)
+                        .ignoresSafeArea(edges: .bottom)
+                } else {
+                    ContentUnavailableView("无法打开说明书", systemImage: "doc.questionmark", description: Text("本地说明书 PDF 文件不存在或已被移除。"))
+                }
+            }
+            .navigationTitle(title)
+            #if os(iOS) || os(visionOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    ToolbarItem(placement: .primaryAction) {
+                        ShareLink(item: fileURL) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 680, minHeight: 760)
+        #endif
+    }
+}
+
+struct BatchInstructionImportView: View {
+    private struct StagedPDF: Identifiable {
+        let id = UUID()
+        let originalFilename: String
+        let stagedURL: URL
+        var matchedDrugID: Int?
+        var matchReason: String
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+
+    @State private var stagedFiles: [StagedPDF] = []
+    @State private var showingPicker = false
+    @State private var isImporting = false
+    @State private var resultMessage: String?
+    @State private var error: String?
+
+    private var activeDrugs: [LocalDrug] {
+        localDrugs.filter { $0.deletedAt == nil }
+    }
+
+    private var matchedCount: Int {
+        stagedFiles.filter { $0.matchedDrugID != nil }.count
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        showingPicker = true
+                    } label: {
+                        Label(stagedFiles.isEmpty ? "选择多个说明书 PDF" : "重新选择 PDF 文件", systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isImporting)
+                } footer: {
+                    Text("可一次选择多份说明书 PDF，系统会按文件名自动匹配药品库中的商品名、通用名称或批准文号；你也可以手动调整对应药品。")
+                }
+
+                if !stagedFiles.isEmpty {
+                    Section("已选文件（已匹配 \(matchedCount) / \(stagedFiles.count)）") {
+                        ForEach($stagedFiles) { $item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Image(systemName: item.matchedDrugID == nil ? "doc.badge.ellipsis" : "doc.fill")
+                                        .foregroundStyle(item.matchedDrugID == nil ? .orange : .teal)
+                                    Text(item.originalFilename)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                Picker("对应药品", selection: $item.matchedDrugID) {
+                                    Text("跳过（不导入）").tag(Optional<Int>.none)
+                                    ForEach(activeDrugs, id: \.id) { drug in
+                                        Text(drug.displayName + (drug.specification.map { " (\($0))" } ?? ""))
+                                            .tag(Optional(drug.id))
+                                    }
+                                }
+                                .font(.caption)
+                                Text(item.matchReason)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    Section {
+                        Button {
+                            Task { await performBatchImport() }
+                        } label: {
+                            HStack {
+                                if isImporting {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在导入…")
+                                } else {
+                                    Label("开始导入（\(matchedCount) 份）", systemImage: "square.and.arrow.down.on.square")
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isImporting || matchedCount == 0)
+                    }
+                }
+
+                if let resultMessage {
+                    Section { Text(resultMessage).foregroundStyle(.teal) }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .nativeGroupedListStyle()
+            .navigationTitle("批量导入说明书")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        cleanupStagedFiles()
+                        dismiss()
+                    }
+                }
+            }
+            .fileImporter(isPresented: $showingPicker, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+                handlePickedFiles(result)
+            }
+            .onDisappear { cleanupStagedFiles() }
+        }
+        #if os(macOS)
+        .frame(minWidth: 540, minHeight: 580)
+        #endif
+    }
+
+    private func handlePickedFiles(_ result: Result<[URL], Error>) {
+        error = nil
+        resultMessage = nil
+        do {
+            let urls = try result.get()
+            guard !urls.isEmpty else { return }
+            cleanupStagedFiles()
+            let stageDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("concenter-batch-pdf-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+
+            var items: [StagedPDF] = []
+            for url in urls {
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let data = try Data(contentsOf: url)
+                let stagedURL = stageDir.appendingPathComponent("\(UUID().uuidString)-\(url.lastPathComponent)")
+                try data.write(to: stagedURL, options: .atomic)
+                let (matchedID, reason) = autoMatchDrug(forFilename: url.lastPathComponent)
+                items.append(StagedPDF(
+                    originalFilename: url.lastPathComponent,
+                    stagedURL: stagedURL,
+                    matchedDrugID: matchedID,
+                    matchReason: reason
+                ))
+            }
+            stagedFiles = items
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func normalizeForMatch(_ text: String) -> String {
+        var s = text.lowercased()
+            .replacingOccurrences(of: ".pdf", with: "")
+            .replacingOccurrences(of: "说明书", with: "")
+        // Strip trailing duplicate suffixes like (1), （1）, _1
+        if let regex = try? NSRegularExpression(pattern: #"[（(]\s*\d+\s*[)）]$"#) {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        let removeChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        return s.unicodeScalars.filter { !removeChars.contains($0) }.map(String.init).joined()
+    }
+
+    private func autoMatchDrug(forFilename filename: String) -> (Int?, String) {
+        let stem = normalizeForMatch(filename)
+        guard !stem.isEmpty else { return (nil, "文件名无法识别，请手动选择") }
+
+        let drugs = activeDrugs
+        // 1. Exact tradeName or name match
+        if let exact = drugs.first(where: {
+            let trade = normalizeForMatch($0.tradeName ?? "")
+            let name = normalizeForMatch($0.name)
+            return (!trade.isEmpty && trade == stem) || (!name.isEmpty && name == stem)
+        }) {
+            return (exact.id, "自动精确匹配：\(exact.displayName)")
+        }
+        // 2. Filename contains tradeName or name (prefer longer match)
+        let contained = drugs.compactMap { drug -> (LocalDrug, Int)? in
+            let trade = normalizeForMatch(drug.tradeName ?? "")
+            let name = normalizeForMatch(drug.name)
+            var best = 0
+            if trade.count >= 2 && stem.contains(trade) { best = max(best, trade.count) }
+            if name.count >= 2 && stem.contains(name) { best = max(best, name.count) }
+            if let approval = drug.approvalNumber.map(normalizeForMatch), approval.count >= 6, stem.contains(approval) {
+                best = max(best, approval.count)
+            }
+            return best > 0 ? (drug, best) : nil
+        }.max(by: { $0.1 < $1.1 })
+        if let match = contained?.0 {
+            return (match.id, "自动包含匹配：\(match.displayName)")
+        }
+        // 3. Drug name or tradeName contains filename stem
+        if stem.count >= 2, let reverse = drugs.first(where: {
+            let trade = normalizeForMatch($0.tradeName ?? "")
+            let name = normalizeForMatch($0.name)
+            return (!trade.isEmpty && trade.contains(stem)) || (!name.isEmpty && name.contains(stem))
+        }) {
+            return (reverse.id, "自动模糊匹配：\(reverse.displayName)")
+        }
+        return (nil, "未找到匹配药品，请手动选择或跳过")
+    }
+
+    private func performBatchImport() async {
+        error = nil
+        resultMessage = nil
+        isImporting = true
+        defer { isImporting = false }
+
+        do {
+            let destination = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("DrugInstructions", isDirectory: true)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+
+            let drugsByID = Dictionary(uniqueKeysWithValues: activeDrugs.map { ($0.id, $0) })
+            var importedCount = 0
+            var createdPaths: [String] = []
+            var oldPathsToDelete: [String] = []
+
+            for item in stagedFiles {
+                guard let drugID = item.matchedDrugID, let drug = drugsByID[drugID] else { continue }
+                let data = try Data(contentsOf: item.stagedURL)
+                let targetURL = destination.appendingPathComponent("\(drug.id)-\(UUID().uuidString)-\(item.originalFilename)")
+                try data.write(to: targetURL, options: .atomic)
+                createdPaths.append(targetURL.path)
+                if let oldPath = drug.instructionPDFURL, oldPath != targetURL.path {
+                    oldPathsToDelete.append(oldPath)
+                }
+                drug.instructionPDFURL = targetURL.path
+                drug.updatedAt = .now
+                importedCount += 1
+            }
+
+            do {
+                try modelContext.save()
+            } catch {
+                modelContext.rollback()
+                for path in createdPaths { try? FileManager.default.removeItem(atPath: path) }
+                throw error
+            }
+            for oldPath in Set(oldPathsToDelete) {
+                try? FileManager.default.removeItem(atPath: oldPath)
+            }
+            cleanupStagedFiles()
+            stagedFiles = []
+            resultMessage = "已成功批量导入 \(importedCount) 份药品说明书 PDF。"
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func cleanupStagedFiles() {
+        let dirs = Set(stagedFiles.map { $0.stagedURL.deletingLastPathComponent() })
+        for dir in dirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+}
+
+struct OnboardingView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(WebDAVSyncCoordinator.self) private var syncCoordinator
+    @Query private var preferences: [LocalPreferences]
+    var onComplete: () -> Void
+
+    @State private var step = 0
+    @State private var notificationStatus = "检查中…"
+    @State private var networkRequested = false
+
+    @State private var notificationsEnabled = true
+    @State private var drugInteractionEnabled = true
+    @State private var deepSeekKey = ""
+    @State private var webDAVURL = ""
+    @State private var webDAVUsername = ""
+    @State private var webDAVPassword = ""
+    @State private var webDAVRemotePath = "Concenter/concenter-sync.json"
+    @State private var webDAVAutoSyncEnabled = false
+    @State private var webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: WebDAVAutoSyncSchedule.defaultTime)
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ProgressView(value: Double(step + 1), total: 3)
+                    .tint(.teal)
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+
+                Group {
+                    if step == 0 {
+                        welcomeStep
+                    } else if step == 1 {
+                        permissionsStep
+                    } else {
+                        settingsStep
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if let error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal)
+                        .padding(.bottom, 6)
+                }
+
+                Divider()
+                HStack {
+                    if step > 0 {
+                        Button("上一步") {
+                            withAnimation { step -= 1 }
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("跳过引导") {
+                            onComplete()
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if step < 2 {
+                        Button("下一步") {
+                            withAnimation { step += 1 }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("保存并开始使用") {
+                            saveAndFinish()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(step == 0 ? "欢迎使用 Concenter" : (step == 1 ? "权限配置" : "初始设置（可选）"))
+            #if os(iOS) || os(visionOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .task {
+                await loadInitialState()
+            }
+        }
+    }
+
+    private var welcomeStep: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(spacing: 10) {
+                    Image(systemName: "pills.circle.fill")
+                        .font(.system(size: 64))
+                        .foregroundStyle(.teal)
+                    Text("Concenter 用药管理")
+                        .font(.title2.bold())
+                    Text("本地优先的个人用药提醒、血药浓度模拟与病例记录工具。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 12)
+
+                onboardingRow(icon: "calendar.badge.clock", title: "日历打卡与当日临时用药",
+                              detail: "管理长期常用药与单日临时用药，支持补打卡与精准取消。")
+                onboardingRow(icon: "chart.xyaxis.line", title: "浓度曲线与 DeepSeek 定制",
+                              detail: "支持左右滑动浏览前后 7 天浓度曲线，并可将说明书药代动力学发送给 DeepSeek 定制专属曲线。")
+                onboardingRow(icon: "doc.richtext", title: "药品库、说明书 PDF 与病例",
+                              detail: "支持 CSV/XLSX 导入药品与病例、批量导入及内置查看说明书 PDF。")
+                onboardingRow(icon: "lock.shield", title: "本机优先与 WebDAV 同步",
+                              detail: "所有数据默认仅保存在本机，密码与 API Key 存储在系统钥匙串。")
+            }
+            .padding()
+        }
+    }
+
+    private func onboardingRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: icon)
+                .font(.title2)
+                .foregroundStyle(.teal)
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline)
+                Text(detail).font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var permissionsStep: some View {
+        Form {
+            Section {
+                LabeledContent("通知权限状态", value: notificationStatus)
+                Button("请求用药通知权限", systemImage: "bell.badge") {
+                    Task {
+                        _ = await ReminderService.requestPermission()
+                        notificationStatus = await InitialPermissionService.notificationStatusDescription()
+                    }
+                }
+            } header: {
+                Text("用药通知权限")
+            } footer: {
+                Text("用于在设定的服药时间准时推送本地提醒，不依赖网络。")
+            }
+
+            Section {
+                LabeledContent("网络权限请求", value: networkRequested ? "已触发" : "未触发")
+                Button("触发网络权限请求", systemImage: "network") {
+                    Task {
+                        await InitialPermissionService.triggerNetworkPermissionPrompt()
+                        networkRequested = true
+                    }
+                }
+            } header: {
+                Text("网络访问权限")
+            } footer: {
+                Text("仅在你使用 WebDAV 跨设备同步或 DeepSeek 药物分析/曲线定制时需要联网。")
+            }
+        }
+    }
+
+    private var settingsStep: some View {
+        Form {
+            Section("基础偏好") {
+                Toggle("开启用药通知", isOn: $notificationsEnabled)
+                Toggle("自动分析药物相互作用", isOn: $drugInteractionEnabled)
+            }
+            Section {
+                SecureField("DeepSeek API Key（可选）", text: $deepSeekKey)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    #endif
+            } header: {
+                Text("DeepSeek AI（可选）")
+            } footer: {
+                Text("用于自动检查药物相互作用与根据说明书定制药代曲线，保存在系统钥匙串。可稍后在「我的 → 通知与同步」填写。")
+            }
+            Section {
+                TextField("WebDAV 地址（https://…）", text: $webDAVURL)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).keyboardType(.URL)
+                    #endif
+                TextField("用户名", text: $webDAVUsername)
+                SecureField("密码 / 应用专用密码", text: $webDAVPassword)
+                TextField("远程文件路径", text: $webDAVRemotePath)
+                Toggle("开启每天自动同步", isOn: $webDAVAutoSyncEnabled)
+                    .disabled(webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if webDAVAutoSyncEnabled && !webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    DatePicker("每日同步时间", selection: $webDAVAutoSyncTime, displayedComponents: .hourAndMinute)
+                }
+            } header: {
+                Text("WebDAV 跨设备同步（可选）")
+            } footer: {
+                Text("如暂不需要跨设备同步可直接留空，点击右下角「保存并开始使用」即可。")
+            }
+        }
+    }
+
+    private func loadInitialState() async {
+        notificationStatus = await InitialPermissionService.notificationStatusDescription()
+        if let pref = preferences.first {
+            notificationsEnabled = pref.notificationsEnabled
+            drugInteractionEnabled = pref.drugInteractionCheckEnabled
+            webDAVURL = pref.webDAVURL
+            webDAVUsername = pref.webDAVUsername
+            webDAVRemotePath = pref.webDAVRemotePath.isEmpty ? "Concenter/concenter-sync.json" : pref.webDAVRemotePath
+            webDAVAutoSyncEnabled = pref.webDAVAutoSyncEnabled
+            webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: pref.webDAVAutoSyncTime)
+        }
+        deepSeekKey = CredentialVault.load(account: "deepseek-api-key")
+        webDAVPassword = CredentialVault.load(account: "webdav-password")
+    }
+
+    private func saveAndFinish() {
+        error = nil
+        do {
+            let trimmedKey = deepSeekKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                try CredentialVault.save(trimmedKey, account: "deepseek-api-key")
+            }
+            let trimmedURL = webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedUser = webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPath = webDAVRemotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !webDAVPassword.isEmpty {
+                try CredentialVault.save(webDAVPassword, account: "webdav-password")
+            }
+            let pref = preferences.first ?? LocalPreferences()
+            let now = Date.now
+            pref.notificationsEnabled = notificationsEnabled
+            pref.notificationsUpdatedAt = now
+            pref.drugInteractionCheckEnabled = drugInteractionEnabled
+            if !trimmedURL.isEmpty {
+                pref.webDAVURL = trimmedURL
+                pref.webDAVUsername = trimmedUser
+                pref.webDAVRemotePath = trimmedPath.isEmpty ? "Concenter/concenter-sync.json" : trimmedPath
+                pref.webDAVAutoSyncEnabled = webDAVAutoSyncEnabled
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: webDAVAutoSyncTime)
+                pref.webDAVAutoSyncTime = WebDAVAutoSyncSchedule.formatTime(hour: comps.hour ?? 21, minute: comps.minute ?? 0)
+            }
+            pref.updatedAt = now
+            if preferences.first == nil { modelContext.insert(pref) }
+            try modelContext.save()
+            syncCoordinator.configureSchedule(context: modelContext)
+            onComplete()
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
+    }
+}
+
 extension Color {
     init(uiColorOrNS color: PlatformColor) { self.init(platformColor: color) }
 }
@@ -2274,6 +2951,7 @@ private extension View {
         #endif
     }
 }
+
 
 #if os(macOS)
 import AppKit
