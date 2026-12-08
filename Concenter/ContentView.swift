@@ -746,17 +746,16 @@ struct ConcentrationView: View {
                         .chartScrollableAxes(.horizontal)
                         .chartXVisibleDomain(length: clampedHours * 3600)
                         .chartScrollPosition(x: $scrollPosition)
-                        .chartXScale(domain: timeline.date.addingTimeInterval(bounds.start * 3600)...timeline.date.addingTimeInterval(bounds.end * 3600))
                         .chartXAxis {
-                            AxisMarks(values: .automatic(desiredCount: 5)) { value in
+                            AxisMarks(values: .stride(by: .hour, count: clampedHours <= 12 ? 2 : 4)) { value in
                                 AxisGridLine()
                                 AxisTick()
                                 AxisValueLabel {
                                     if let date = value.as(Date.self) {
-                                        let isLeading = value.index == 0
-                                        let isMidnight = Calendar.current.component(.hour, from: date) == 0 &&
-                                            Calendar.current.component(.minute, from: date) == 0
-                                        if isLeading || isMidnight {
+                                        let hourComponent = Calendar.current.component(.hour, from: date)
+                                        let minuteComponent = Calendar.current.component(.minute, from: date)
+                                        let isMidnight = hourComponent == 0 && minuteComponent == 0
+                                        if isMidnight {
                                             VStack(alignment: .leading, spacing: 1) {
                                                 Text(date.formatted(.dateTime.month(.defaultDigits).day(.defaultDigits)))
                                                     .font(.caption2.weight(.semibold))
@@ -772,21 +771,14 @@ struct ConcentrationView: View {
                             }
                         }
                         .chartYAxisLabel("相对浓度（叠加值）")
-                        .chartOverlay { proxy in
-                            GeometryReader { geometry in
-                                Color.clear
-                                    .contentShape(Rectangle())
-                                    .gesture(
-                                        SpatialTapGesture().onEnded { value in
-                                            selectNearestHalfHour(
-                                                at: value.location,
-                                                proxy: proxy,
-                                                geometry: geometry,
-                                                referenceDate: timeline.date,
-                                                bounds: bounds
-                                            )
-                                        }
-                                    )
+                        .chartGesture { proxy in
+                            SpatialTapGesture().onEnded { value in
+                                selectNearestHalfHour(
+                                    atX: value.location.x,
+                                    proxy: proxy,
+                                    referenceDate: timeline.date,
+                                    bounds: bounds
+                                )
                             }
                         }
                         .frame(height: 260)
@@ -823,17 +815,12 @@ struct ConcentrationView: View {
     }
 
     private func selectNearestHalfHour(
-        at location: CGPoint,
+        atX x: CGFloat,
         proxy: ChartProxy,
-        geometry: GeometryProxy,
         referenceDate: Date,
         bounds: (start: Double, end: Double)
     ) {
-        guard let plotFrame = proxy.plotFrame else { return }
-        let frame = geometry[plotFrame]
-        let relativeX = location.x - frame.origin.x
-        guard relativeX >= 0, relativeX <= frame.width,
-              let tappedDate = proxy.value(atX: relativeX, as: Date.self) else { return }
+        guard let tappedDate = proxy.value(atX: x, as: Date.self) else { return }
         let hour = tappedDate.timeIntervalSince(referenceDate) / 3600
         let snapped = min(max((hour * 2).rounded() / 2, bounds.start), bounds.end)
         selectedCurveHour = snapped
