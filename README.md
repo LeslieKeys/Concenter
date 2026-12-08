@@ -10,7 +10,7 @@
 
 [使用说明](使用说明.md)｜[快速上手教程](教程.md)｜[源码仓库](https://mc.llkeys.top:9832/LeslieKeys/Concenter)
 
-<img src="https://img.shields.io/badge/version-1.0.1%20(build%2012)-blue?style=flat-square" height="20" alt="Version">
+<img src="https://img.shields.io/badge/version-1.0.1%20(build%2013)-blue?style=flat-square" height="20" alt="Version">
 <img src="https://img.shields.io/badge/platform-iOS%20%7C%20iPadOS%20%7C%20macOS%20%7C%20visionOS-black?style=flat-square&logo=apple&logoColor=white" height="20" alt="Platforms">
 <img src="https://img.shields.io/badge/SwiftUI%20%2B%20SwiftData-F05138?style=flat-square&logo=swift&logoColor=white" height="20" alt="SwiftUI + SwiftData">
 <img src="https://img.shields.io/badge/storage-Local%20First-008080?style=flat-square" height="20" alt="Local First">
@@ -40,7 +40,7 @@
 ### 自定义 n 小时浓度曲线
 * **自由设定展示范围**：以当前时间为中心展示前后各 `n/2` 小时，支持通过加减号调整 `6–24` 小时总时长，并自动记忆你的窗口偏好。
 * **简化一室口服吸收 / 消除模型**：结合实际打卡时间、可解析剂量（如 `1 片`、`0.5 片`、`1/2 片`、`半片`、`10 mg`）及药品半衰期与达峰时间进行多剂量叠加估算，自动纳入窗口前长半衰期药物的残留贡献。
-* **点击吸附 0.5 小时读数**：横轴随当前时间动态滚动，点击图表任意位置即自动吸附到最近的 `0.5` 小时节点并高亮显示该时刻的相对浓度估算值；曲线完全在本地计算，不上传至任何 AI 服务。
+* **动态可滑动图表与点击读数**：支持左右自由滑动浏览前后 7 天曲线并在横坐标最左端实时标明日期；点击图表任意位置即自动吸附到最近的 `0.5` 小时节点并高亮显示该时刻的相对浓度估算值；曲线完全在本地计算，不上传至任何 AI 服务。
 
 ### 药品库、病例与自动安全筛查
 * **本地药品库与说明书 PDF**：支持手动录入、编辑与删除药品，支持批量导入 **CSV / XLSX** 药表，并可为每种药品保存本地 **PDF 说明书**。

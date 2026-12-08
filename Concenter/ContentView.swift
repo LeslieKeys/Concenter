@@ -617,12 +617,14 @@ struct ConcentrationView: View {
     @AppStorage("concentrationWindowHours") private var windowHours = 24.0
     @State private var selectedDrugID: Int?
     @State private var selectedCurveHour: Double?
+    @State private var scrollPosition: Date = Date.now.addingTimeInterval(-12 * 3600)
+    @State private var didInitializeScroll = false
     @State private var error: String?
 
+    private let scrollableHalfSpanHours: Double = 168
     private var clampedHours: Double { min(max(windowHours.rounded(), 6), 24) }
-    private var windowBounds: (start: Double, end: Double) {
-        let half = clampedHours / 2
-        return (-half, half)
+    private var scrollableBounds: (start: Double, end: Double) {
+        (-scrollableHalfSpanHours, scrollableHalfSpanHours)
     }
 
     private var drugs: [Drug] { localDrugs.filter { $0.deletedAt == nil }.map(Drug.init(local:)).filter { ($0.halflifeHours ?? 0) > 0 && ($0.tmaxHours ?? 0) > 0 } }
@@ -644,7 +646,7 @@ struct ConcentrationView: View {
                   let amount = DoseAmount.parse(dosage) else { return nil }
             return (log.date, amount)
         }
-        let bounds = windowBounds
+        let bounds = scrollableBounds
         let result = ConcentrationModel.curve(doses: doses.map {
             ConcentrationModel.Dose(hour: $0.date.timeIntervalSince(now) / 3600, amount: $0.amount)
         }, halfLife: halfLife, tmax: tmax, startHour: bounds.start, endHour: bounds.end)
@@ -667,7 +669,7 @@ struct ConcentrationView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
         let result = curve(at: timeline.date)
-        let bounds = windowBounds
+        let bounds = scrollableBounds
         let halfText = (clampedHours / 2).formatted(.number.precision(.fractionLength(0...1)))
         List {
             Section("药代动力学模拟") {
@@ -679,7 +681,10 @@ struct ConcentrationView: View {
                     Stepper(value: Binding(
                         get: { clampedHours },
                         set: { newValue in
-                            windowHours = min(max(newValue.rounded(), 6), 24)
+                            let clamped = min(max(newValue.rounded(), 6), 24)
+                            let previousCenter = scrollPosition.addingTimeInterval((clampedHours / 2) * 3600)
+                            windowHours = clamped
+                            scrollPosition = previousCenter.addingTimeInterval(-(clamped / 2) * 3600)
                             selectedCurveHour = nil
                         }
                     ), in: 6...24, step: 1) {
@@ -690,6 +695,20 @@ struct ConcentrationView: View {
                          let selectedPoint = selectedCurveHour.flatMap { target in
                              result.points.min(by: { abs($0.hour - target) < abs($1.hour - target) })
                          }
+                         HStack {
+                             Label(
+                                 scrollPosition.formatted(.dateTime.year().month().day().weekday(.abbreviated)),
+                                 systemImage: "calendar"
+                             )
+                             .font(.caption.weight(.medium))
+                             .foregroundStyle(.secondary)
+                             Spacer()
+                             Button("回到现在") {
+                                 scrollPosition = timeline.date.addingTimeInterval(-(clampedHours / 2) * 3600)
+                             }
+                             .font(.caption)
+                             .buttonStyle(.borderless)
+                         }
                          Chart {
                              ForEach(result.points, id: \.hour) { point in
                                  let date = timeline.date.addingTimeInterval(point.hour * 3600)
@@ -699,6 +718,9 @@ struct ConcentrationView: View {
                                      .foregroundStyle(.teal)
                                      .interpolationMethod(.linear)
                              }
+                             RuleMark(x: .value("现在", timeline.date))
+                                 .foregroundStyle(.teal.opacity(0.45))
+                                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                              if let selectedPoint {
                                  let selectedDate = timeline.date.addingTimeInterval(selectedPoint.hour * 3600)
                                  RuleMark(x: .value("所选时间", selectedDate))
@@ -721,8 +743,34 @@ struct ConcentrationView: View {
                                      }
                              }
                          }
+                        .chartScrollableAxes(.horizontal)
+                        .chartXVisibleDomain(length: clampedHours * 3600)
+                        .chartScrollPosition(x: $scrollPosition)
                         .chartXScale(domain: timeline.date.addingTimeInterval(bounds.start * 3600)...timeline.date.addingTimeInterval(bounds.end * 3600))
-                        .chartXAxisLabel("时间（随当前时间滚动）")
+                        .chartXAxis {
+                            AxisMarks(values: .automatic(desiredCount: 5)) { value in
+                                AxisGridLine()
+                                AxisTick()
+                                AxisValueLabel {
+                                    if let date = value.as(Date.self) {
+                                        let isLeading = value.index == 0
+                                        let isMidnight = Calendar.current.component(.hour, from: date) == 0 &&
+                                            Calendar.current.component(.minute, from: date) == 0
+                                        if isLeading || isMidnight {
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(date.formatted(.dateTime.month(.defaultDigits).day(.defaultDigits)))
+                                                    .font(.caption2.weight(.semibold))
+                                                Text(date.formatted(date: .omitted, time: .shortened))
+                                                    .font(.caption2)
+                                            }
+                                        } else {
+                                            Text(date.formatted(date: .omitted, time: .shortened))
+                                                .font(.caption2)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         .chartYAxisLabel("相对浓度（叠加值）")
                         .chartOverlay { proxy in
                             GeometryReader { geometry in
@@ -747,13 +795,13 @@ struct ConcentrationView: View {
                             LabeledContent("所选时间", value: selectedDate.formatted(date: .abbreviated, time: .shortened))
                             LabeledContent("该点相对浓度", value: selectedPoint.level.formatted(.number.precision(.fractionLength(2))))
                         } else {
-                            Text("点击图表任意位置，将自动吸附至最近的 0.5 小时节点查看浓度。")
+                            Text("左右滑动浏览曲线，点击任意位置自动吸附至最近 0.5 小时查看浓度。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
                         LabeledContent("达峰时间", value: "\((selectedDrug?.tmaxHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
                         LabeledContent("半衰期", value: "\((selectedDrug?.halflifeHours ?? 0).formatted(.number.precision(.significantDigits(2)))) 小时")
-                          Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；显示范围外仍有可见贡献的记录也会纳入。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
+                          Text("依据实际打卡时间叠加每次服药的吸收与消除曲线；支持左右滑动查看前后 7 天。剂量解析与浓度为估算值，仅供参考，不构成剂量建议。")
                               .font(.caption).foregroundStyle(.secondary)
                      } else {
                          ContentUnavailableView("暂无可绘制服药记录", systemImage: "chart.xyaxis.line", description: Text(result.warning ?? "选择有达峰时间、半衰期且已有服药打卡的药品。剂量需可解析，例如 1 片或 10 mg。"))
@@ -766,6 +814,10 @@ struct ConcentrationView: View {
         .navigationTitle("浓度曲线")
         .onAppear {
             windowHours = clampedHours
+            if !didInitializeScroll {
+                scrollPosition = timeline.date.addingTimeInterval(-(clampedHours / 2) * 3600)
+                didInitializeScroll = true
+            }
         }
         }
     }
