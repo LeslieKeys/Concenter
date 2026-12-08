@@ -664,26 +664,6 @@ struct ConcentrationView: View {
         return (result.points, result.count, warnings.isEmpty ? nil : warnings.joined(separator: "\n"))
     }
 
-    private func clickablePoints(from points: [(hour: Double, level: Double)], bounds: (start: Double, end: Double)) -> [(hour: Double, level: Double)] {
-        guard !points.isEmpty else { return [] }
-        let step: Double = clampedHours <= 12 ? 0.5 : 1.0
-        var targets: [Double] = [0]
-        var offset = step
-        while offset <= bounds.end + 0.0001 {
-            targets.append(offset)
-            targets.append(-offset)
-            offset += step
-        }
-        var matched: [(hour: Double, level: Double)] = []
-        for target in targets.sorted() where target >= bounds.start - 0.0001 && target <= bounds.end + 0.0001 {
-            guard let nearest = points.min(by: { abs($0.hour - target) < abs($1.hour - target) }) else { continue }
-            if !matched.contains(where: { abs($0.hour - nearest.hour) < 0.0001 }) {
-                matched.append(nearest)
-            }
-        }
-        return matched
-    }
-
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
         let result = curve(at: timeline.date)
@@ -707,10 +687,8 @@ struct ConcentrationView: View {
                     }
                     if let warning = result.warning { Text(warning).foregroundStyle(.orange) }
                      if !result.points.isEmpty {
-                         let samplePoints = clickablePoints(from: result.points, bounds: bounds)
                          let selectedPoint = selectedCurveHour.flatMap { target in
-                             samplePoints.min(by: { abs($0.hour - target) < abs($1.hour - target) })
-                                 ?? result.points.min(by: { abs($0.hour - target) < abs($1.hour - target) })
+                             result.points.min(by: { abs($0.hour - target) < abs($1.hour - target) })
                          }
                          Chart {
                              ForEach(result.points, id: \.hour) { point in
@@ -721,40 +699,55 @@ struct ConcentrationView: View {
                                      .foregroundStyle(.teal)
                                      .interpolationMethod(.linear)
                              }
-                             ForEach(samplePoints, id: \.hour) { point in
-                                 let date = timeline.date.addingTimeInterval(point.hour * 3600)
-                                 let isSelected = selectedPoint.map { abs($0.hour - point.hour) < 0.0001 } ?? false
-                                 PointMark(x: .value("时间", date), y: .value("相对浓度", point.level))
-                                     .foregroundStyle(isSelected ? .orange : .teal)
-                                     .symbolSize(isSelected ? 64 : 26)
-                             }
                              if let selectedPoint {
-                                 RuleMark(x: .value("所选时间", timeline.date.addingTimeInterval(selectedPoint.hour * 3600)))
-                                     .foregroundStyle(.secondary)
+                                 let selectedDate = timeline.date.addingTimeInterval(selectedPoint.hour * 3600)
+                                 RuleMark(x: .value("所选时间", selectedDate))
+                                     .foregroundStyle(.secondary.opacity(0.6))
+                                 PointMark(x: .value("所选时间", selectedDate), y: .value("相对浓度", selectedPoint.level))
+                                     .foregroundStyle(.orange)
+                                     .symbolSize(64)
+                                     .annotation(position: .top, spacing: 6, overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
+                                         VStack(spacing: 1) {
+                                             Text(selectedDate.formatted(date: .omitted, time: .shortened))
+                                                 .font(.caption2)
+                                                 .foregroundStyle(.secondary)
+                                             Text(selectedPoint.level.formatted(.number.precision(.fractionLength(2))))
+                                                 .font(.caption.weight(.semibold))
+                                                 .foregroundStyle(.primary)
+                                         }
+                                         .padding(.horizontal, 6)
+                                         .padding(.vertical, 3)
+                                         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                                     }
                              }
                          }
                         .chartXScale(domain: timeline.date.addingTimeInterval(bounds.start * 3600)...timeline.date.addingTimeInterval(bounds.end * 3600))
                         .chartXAxisLabel("时间（随当前时间滚动）")
                         .chartYAxisLabel("相对浓度（叠加值）")
-                        .chartXSelection(value: Binding<Date?>(
-                            get: { selectedCurveHour.map { timeline.date.addingTimeInterval($0 * 3600) } },
-                            set: { date in
-                                guard let date else { selectedCurveHour = nil; return }
-                                let hour = date.timeIntervalSince(timeline.date) / 3600
-                                if let nearest = samplePoints.min(by: { abs($0.hour - hour) < abs($1.hour - hour) }) {
-                                    selectedCurveHour = nearest.hour
-                                } else {
-                                    selectedCurveHour = min(max(hour, bounds.start), bounds.end)
-                                }
+                        .chartOverlay { proxy in
+                            GeometryReader { geometry in
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .gesture(
+                                        SpatialTapGesture().onEnded { value in
+                                            selectNearestHalfHour(
+                                                at: value.location,
+                                                proxy: proxy,
+                                                geometry: geometry,
+                                                referenceDate: timeline.date,
+                                                bounds: bounds
+                                            )
+                                        }
+                                    )
                             }
-                        ))
+                        }
                         .frame(height: 260)
                         if let selectedPoint {
                             let selectedDate = timeline.date.addingTimeInterval(selectedPoint.hour * 3600)
                             LabeledContent("所选时间", value: selectedDate.formatted(date: .abbreviated, time: .shortened))
                             LabeledContent("该点相对浓度", value: selectedPoint.level.formatted(.number.precision(.fractionLength(2))))
                         } else {
-                            Text("点击曲线上的圆点查看该时刻相对浓度。")
+                            Text("点击图表任意位置，将自动吸附至最近的 0.5 小时节点查看浓度。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         LabeledContent("纳入服药记录", value: "\(result.count) 次")
@@ -775,6 +768,23 @@ struct ConcentrationView: View {
             windowHours = clampedHours
         }
         }
+    }
+
+    private func selectNearestHalfHour(
+        at location: CGPoint,
+        proxy: ChartProxy,
+        geometry: GeometryProxy,
+        referenceDate: Date,
+        bounds: (start: Double, end: Double)
+    ) {
+        guard let plotFrame = proxy.plotFrame else { return }
+        let frame = geometry[plotFrame]
+        let relativeX = location.x - frame.origin.x
+        guard relativeX >= 0, relativeX <= frame.width,
+              let tappedDate = proxy.value(atX: relativeX, as: Date.self) else { return }
+        let hour = tappedDate.timeIntervalSince(referenceDate) / 3600
+        let snapped = min(max((hour * 2).rounded() / 2, bounds.start), bounds.end)
+        selectedCurveHour = snapped
     }
 }
 

@@ -10,7 +10,7 @@
 
 [使用说明](使用说明.md)｜[快速上手教程](教程.md)｜[源码仓库](https://mc.llkeys.top:9832/LeslieKeys/Concenter)
 
-<img src="https://img.shields.io/badge/version-1.0.1%20(build%2011)-blue?style=flat-square" height="20" alt="Version">
+<img src="https://img.shields.io/badge/version-1.0.1%20(build%2012)-blue?style=flat-square" height="20" alt="Version">
 <img src="https://img.shields.io/badge/platform-iOS%20%7C%20iPadOS%20%7C%20macOS%20%7C%20visionOS-black?style=flat-square&logo=apple&logoColor=white" height="20" alt="Platforms">
 <img src="https://img.shields.io/badge/SwiftUI%20%2B%20SwiftData-F05138?style=flat-square&logo=swift&logoColor=white" height="20" alt="SwiftUI + SwiftData">
 <img src="https://img.shields.io/badge/storage-Local%20First-008080?style=flat-square" height="20" alt="Local First">
@@ -40,7 +40,7 @@
 ### 自定义 n 小时浓度曲线
 * **自由设定展示范围**：以当前时间为中心展示前后各 `n/2` 小时，支持通过加减号调整 `6–24` 小时总时长，并自动记忆你的窗口偏好。
 * **简化一室口服吸收 / 消除模型**：结合实际打卡时间、可解析剂量（如 `1 片`、`0.5 片`、`1/2 片`、`半片`、`10 mg`）及药品半衰期与达峰时间进行多剂量叠加估算，自动纳入窗口前长半衰期药物的残留贡献。
-* **交互式可点击数据点**：横轴随当前时间动态滚动，曲线上展示清晰的可点击圆点，点击即可查看对应时刻的相对浓度估算值；曲线完全在本地计算，不上传至任何 AI 服务。
+* **点击吸附 0.5 小时读数**：横轴随当前时间动态滚动，点击图表任意位置即自动吸附到最近的 `0.5` 小时节点并高亮显示该时刻的相对浓度估算值；曲线完全在本地计算，不上传至任何 AI 服务。
 
 ### 药品库、病例与自动安全筛查
 * **本地药品库与说明书 PDF**：支持手动录入、编辑与删除药品，支持批量导入 **CSV / XLSX** 药表，并可为每种药品保存本地 **PDF 说明书**。
@@ -60,7 +60,7 @@
 | **数据存储** | ✅ 默认 100% 本机 SwiftData，无强制云账号 | 通常需注册账号并托管在第三方服务器 |
 | **提醒机制** | ✅ 专注本机通知推送，不污染日历或提醒事项 | 常与日历/待办混杂，管理不便 |
 | **服药打卡** | ✅ 支持即时打卡、自选时间补打卡与同步取消 | 多为一次性勾选，难以补记精确时间 |
-| **浓度可视化** | ✅ 本地一室模型模拟，自定义 6–24 小时居中窗口与可点击数据点 | 无药代动力学估算能力 |
+| **浓度可视化** | ✅ 本地一室模型模拟，自定义 6–24 小时居中窗口与点击吸附 0.5 小时读数 | 无药代动力学估算能力 |
 | **跨设备同步** | ✅ 自托管 HTTPS WebDAV，支持每日定时自动同步 | 依赖厂商私有云或订阅服务 |
 | **隐私边界** | ✅ 病例仅存本机，密码仅存钥匙串，数据量随时可查 | 权限与数据去向通常不透明 |
 
