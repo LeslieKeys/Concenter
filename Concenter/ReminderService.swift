@@ -116,14 +116,16 @@ enum ReminderService {
         let otherCount = pending.filter { !$0.identifier.hasPrefix("schedule-") }.count
         let availableSlots = max(0, 64 - otherCount)
         let sortedRequests = requests.sorted(by: { $0.date < $1.date })
-        let didTruncate = sortedRequests.count > availableSlots && availableSlots > 1
-        let scheduleLimit = didTruncate ? availableSlots - 1 : availableSlots
+        let didTruncate = sortedRequests.count > availableSlots && availableSlots >= 1
+        let scheduleLimit = didTruncate ? max(0, availableSlots - 1) : availableSlots
         var scheduledItems = Array(sortedRequests.prefix(scheduleLimit))
-        if didTruncate, let lastScheduledDate = scheduledItems.last?.date {
-            let refillDate = lastScheduledDate.addingTimeInterval(60)
+        if didTruncate {
+            let refillDate = scheduledItems.last?.date.addingTimeInterval(60)
+                ?? sortedRequests.first?.date
+                ?? now.addingTimeInterval(60)
             let refillContent = UNMutableNotificationContent()
             refillContent.title = "用药提醒需要续期"
-            refillContent.body = "系统通知队列即将用完，请打开 Concenter 以自动安排后续有限期用药提醒。"
+            refillContent.body = "系统通知队列即将用完，请打开 Concenter 以自动安排后续用药提醒。"
             refillContent.sound = .default
             let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: refillDate)
             let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
@@ -201,8 +203,8 @@ final class ReminderNotificationDelegate: NSObject, UNUserNotificationCenterDele
                 }
                 let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: now))
                 log.capture(schedule)
+                log.stockDeducted = StockTracker.deductStock(forDrugID: schedule.drugID, dosage: schedule.dosage, context: context)
                 context.insert(log)
-                StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: context)
                 try? context.save()
                 Task { await MedicationLiveActivityManager.syncUpcoming(context: context) }
             }

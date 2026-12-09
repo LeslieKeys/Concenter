@@ -161,9 +161,13 @@ struct DoseAmount: Equatable {
             .replacingOccurrences(of: "半", with: "0.5")
             .replacingOccurrences(of: "每次", with: "")
             .replacingOccurrences(of: "一次", with: "")
+            .replacingOccurrences(of: "每日", with: "")
+            .replacingOccurrences(of: "每天", with: "")
+            .replacingOccurrences(of: "一日", with: "")
+            .replacingOccurrences(of: "一天", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        // Strip common Chinese/English frequency suffixes like "/次", "/日", "每次", "每剂"
-        for suffix in ["/次", "／次", "/剂", "／剂", "每回", "每顿"] {
+        // Strip common Chinese/English frequency suffixes like "/次", "/日", "/天", "/剂"
+        for suffix in ["/次", "／次", "/日", "／日", "/天", "／天", "/剂", "／剂", "每回", "每顿"] {
             if cleaned.hasSuffix(suffix) {
                 cleaned = String(cleaned.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }

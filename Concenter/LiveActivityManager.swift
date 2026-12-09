@@ -58,7 +58,7 @@ enum MedicationLiveActivityManager {
               let allLogs = try? context.fetch(FetchDescriptor<LocalIntakeLog>()) else { return }
 
         let todaysSchedules = allSchedules.filter { s in
-            s.deletedAt == nil && !s.isArchived &&
+            s.deletedAt == nil && !s.isArchived && s.notificationEnabled &&
             (s.weekdaySet.isEmpty || s.weekdaySet.contains(weekday)) &&
             (s.startDate == nil || s.startDate! <= todayString) &&
             (s.endDate == nil || s.endDate! >= todayString)

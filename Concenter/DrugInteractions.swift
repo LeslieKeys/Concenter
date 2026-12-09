@@ -14,14 +14,22 @@ enum InteractionPreference {
 }
 
 enum DrugInteractionService {
+    static func activeMedicationNames(excludingScheduleID: Int? = nil, context: ModelContext, on date: Date = .now) throws -> [String] {
+        let todayString = ISO8601DateFormatter.concenterDate.string(from: date)
+        let schedules = try context.fetch(FetchDescriptor<LocalSchedule>()).filter { s in
+            s.deletedAt == nil && !s.isArchived && s.id != excludingScheduleID &&
+            (s.startDate == nil || s.startDate! <= todayString) &&
+            (s.endDate == nil || s.endDate! >= todayString)
+        }
+        return Array(Set(schedules.map { $0.drugName.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty })).sorted()
+    }
+
     static func assess(newDrugName: String, excludingScheduleID: Int? = nil, context: ModelContext, apiKey: String) async throws -> InteractionAssessment? {
         let trimmed = newDrugName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let schedules = try context.fetch(FetchDescriptor<LocalSchedule>()).filter {
-            $0.deletedAt == nil && !$0.isArchived && $0.id != excludingScheduleID
-        }
-        let existingNames = Array(Set(schedules.map { $0.drugName.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.localizedCaseInsensitiveCompare(trimmed) != .orderedSame })).sorted()
+        let existingNames = try activeMedicationNames(excludingScheduleID: excludingScheduleID, context: context)
+            .filter { $0.localizedCaseInsensitiveCompare(trimmed) != .orderedSame }
         guard !existingNames.isEmpty else { return nil }
         let medications = existingNames + [trimmed]
         let prompt = "请筛查以下患者正在使用的药物与新添加药物之间已知的临床重要相互作用。请简要分级并说明相互作用机制、可能风险、需要向医生或药师确认的信息；明确指出资料不足，不给出停药或自行调整剂量指令。药物列表：\(medications.joined(separator: "、"))。此结果仅作安全提示，不构成诊断或治疗建议。"
@@ -65,13 +73,16 @@ enum DrugInteractionService {
     }
 
     private func enqueue(drugName: String, dedupeKey: String, excludingScheduleID: Int?, context: ModelContext) {
-        guard !completedKeys.contains(dedupeKey), !queuedKeys.contains(dedupeKey) else { return }
+        let activeMeds = (try? DrugInteractionService.activeMedicationNames(excludingScheduleID: excludingScheduleID, context: context)) ?? []
+        let fingerprint = activeMeds.joined(separator: "|")
+        let fullDedupeKey = "\(dedupeKey)|\(fingerprint)"
+        guard !completedKeys.contains(fullDedupeKey), !queuedKeys.contains(fullDedupeKey) else { return }
         guard InteractionPreference.enabled(context: context) else { return }
         let key = CredentialVault.load(account: "deepseek-api-key").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
 
-        queuedKeys.insert(dedupeKey)
-        pendingChecks.append(PendingCheck(drugName: drugName, dedupeKey: dedupeKey, excludingScheduleID: excludingScheduleID))
+        queuedKeys.insert(fullDedupeKey)
+        pendingChecks.append(PendingCheck(drugName: drugName, dedupeKey: fullDedupeKey, excludingScheduleID: excludingScheduleID))
         startDrainingIfNeeded(context: context)
     }
 

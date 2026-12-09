@@ -21,11 +21,11 @@ if [[ "$BUMP" -eq 1 ]]; then
 import re, sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
-match = re.search(r'("CURRENT_PROJECT_VERSION"\s*:\s*")(\d+)(")', text)
-if not match:
+matches = re.findall(r'"CURRENT_PROJECT_VERSION"\s*:\s*"(\d+)"', text)
+if not matches:
     raise SystemExit("CURRENT_PROJECT_VERSION not found in project.xcproj")
-next_build = str(int(match.group(2)) + 1)
-updated = text[:match.start(2)] + next_build + text[match.end(2):]
+next_build = str(max(int(v) for v in matches) + 1)
+updated = re.sub(r'("CURRENT_PROJECT_VERSION"\s*:\s*")\d+(")', rf'\g<1>{next_build}\g<2>', text)
 open(path, "w", encoding="utf-8").write(updated)
 print(next_build)
 PY

@@ -115,6 +115,7 @@ import SwiftData
     var drugID: Int? = nil
     var dosage: String? = nil
     var snapshotInferred: Bool? = nil
+    var stockDeducted: Double? = nil
     var updatedAt: Date
     init(id: UUID = UUID(), scheduleID: Int, actualTime: String, status: String = LocalIntakeLog.statusTaken, updatedAt: Date = .now) {
         self.id = id; self.scheduleID = scheduleID; self.actualTime = actualTime; self.status = status
@@ -280,16 +281,41 @@ enum StockTracker {
         return nil
     }
 
+    /// Deducts stock for a check-in and returns the actual amount deducted (clamped at 0)
+    /// so cancelling the check-in restores only what was actually deducted.
     @discardableResult
-    static func adjustStock(forDrugID drugID: Int?, dosage: String?, deltaSign: Double, context: ModelContext) -> Bool {
-        guard let drugID, let amount = doseUnits(from: dosage) else { return false }
+    static func deductStock(forDrugID drugID: Int?, dosage: String?, context: ModelContext) -> Double {
+        guard let drugID, let amount = doseUnits(from: dosage), amount > 0 else { return 0 }
         guard let drugs = try? context.fetch(FetchDescriptor<LocalDrug>()),
               let drug = drugs.first(where: { $0.id == drugID && $0.deletedAt == nil }),
-              let current = drug.remainingStock, current.isFinite else { return false }
-        let updated = max(0, ((current + deltaSign * amount) * 100).rounded() / 100)
+              let current = drug.remainingStock, current.isFinite, current > 0 else { return 0 }
+        let actualDeducted = min(current, amount)
+        let updated = max(0, ((current - actualDeducted) * 100).rounded() / 100)
         drug.remainingStock = updated
         drug.updatedAt = .now
-        return true
+        return (actualDeducted * 100).rounded() / 100
+    }
+
+    /// Restores stock when a check-in is cancelled, using the exact recorded deduction if present.
+    @discardableResult
+    static func restoreStock(forDrugID drugID: Int?, recordedDeduction: Double?, fallbackDosage: String?, context: ModelContext) -> Double {
+        guard let drugID else { return 0 }
+        let amountToRestore: Double
+        if let recorded = recordedDeduction, recorded.isFinite {
+            guard recorded > 0 else { return 0 }
+            amountToRestore = recorded
+        } else if let parsed = doseUnits(from: fallbackDosage), parsed > 0 {
+            amountToRestore = parsed
+        } else {
+            return 0
+        }
+        guard let drugs = try? context.fetch(FetchDescriptor<LocalDrug>()),
+              let drug = drugs.first(where: { $0.id == drugID && $0.deletedAt == nil }),
+              let current = drug.remainingStock, current.isFinite else { return 0 }
+        let updated = ((current + amountToRestore) * 100).rounded() / 100
+        drug.remainingStock = updated
+        drug.updatedAt = .now
+        return amountToRestore
     }
 
     /// Formats a Date into a locale-independent 24-hour "HH:mm" string (safe under 12-hour locales).

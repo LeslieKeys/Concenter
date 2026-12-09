@@ -127,8 +127,8 @@ enum AppSection: String, CaseIterable, Identifiable {
     static var settings: [AppSection] { [.profile] }
     var title: String {
         switch self {
-        case .calendar: "日历"
-        case .common: "常用药"
+        case .calendar: "今日"
+        case .common: "用药"
         case .concentration: "曲线"
         case .drugs: "药品库"
         case .records: "病例"
@@ -138,11 +138,11 @@ enum AppSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .calendar: "calendar"
-        case .common: "pills"
+        case .common: "pills.fill"
         case .concentration: "chart.xyaxis.line"
-        case .drugs: "books.vertical"
-        case .records: "cross.case"
-        case .profile: "person.crop.circle"
+        case .drugs: "books.vertical.fill"
+        case .records: "cross.case.fill"
+        case .profile: "person.crop.circle.fill"
         }
     }
     @ViewBuilder var view: some View {
@@ -305,20 +305,10 @@ struct CalendarView: View {
                             HStack(spacing: 6) {
                                 Text(item.drugName).fontWeight(.semibold)
                                 if item.isSingleDay {
-                                    Text("仅当日")
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(.teal.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(.teal)
+                                    Text("仅当日").concenterTag(color: .teal)
                                 }
                                 if linkedDrug?.isLowStock == true {
-                                    Text("余药不足")
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(.orange.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(.orange)
+                                    Text("余药不足").concenterTag(color: .orange)
                                 }
                             }
                             Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")").font(.caption).foregroundStyle(.secondary)
@@ -332,22 +322,22 @@ struct CalendarView: View {
                         Spacer()
                         if let active {
                             Button("取消打卡") { beginCancel(schedule: item, active: active) }
-                                .buttonStyle(.bordered)
+                                .concenterSecondaryButton()
                                 .controlSize(.small)
                         } else if isToday {
                             Button("打卡") {
                                 let targetDate = selectedDate
                                 Task { await take(item, on: targetDate, at: .now) }
                             }
-                                .buttonStyle(.borderedProminent)
+                                .concenterPrimaryButton()
                                 .controlSize(.small)
                         } else if isPastDay {
                             Button("补打卡") { beginMakeup(for: item) }
-                                .buttonStyle(.bordered)
+                                .concenterSecondaryButton()
                                 .controlSize(.small)
                         } else {
                             Button("打卡") { }
-                                .buttonStyle(.bordered)
+                                .concenterSecondaryButton()
                                 .controlSize(.small)
                                 .disabled(true)
                         }
@@ -580,8 +570,8 @@ struct CalendarView: View {
         do {
             let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: actualDate))
             log.capture(schedule)
+            log.stockDeducted = StockTracker.deductStock(forDrugID: schedule.drugID, dosage: schedule.dosage, context: modelContext)
             modelContext.insert(log)
-            StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: modelContext)
             try modelContext.save()
             error = nil
             await loadLogs()
@@ -602,12 +592,13 @@ struct CalendarView: View {
             target.status = LocalIntakeLog.statusCancelled
             target.updatedAt = .now
             let fallbackSchedule = localSchedules.first(where: { $0.id == target.scheduleID })
-            StockTracker.adjustStock(
+            StockTracker.restoreStock(
                 forDrugID: target.drugID ?? fallbackSchedule?.drugID,
-                dosage: target.dosage ?? fallbackSchedule?.dosage,
-                deltaSign: 1,
+                recordedDeduction: target.stockDeducted,
+                fallbackDosage: target.dosage ?? fallbackSchedule?.dosage,
                 context: modelContext
             )
+            target.stockDeducted = 0
             try modelContext.save()
             error = nil
             await loadLogs()
@@ -817,8 +808,8 @@ private struct SingleDayMedicationSheet: View {
                 let actualDate = min(chosenTimestamp, Date.now)
                 let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: actualDate))
                 log.capture(schedule)
+                log.stockDeducted = StockTracker.deductStock(forDrugID: schedule.drugID, dosage: schedule.dosage, context: modelContext)
                 modelContext.insert(log)
-                StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: modelContext)
             }
             try modelContext.save()
             await ReminderService.schedule(schedule, context: modelContext)
@@ -1089,27 +1080,57 @@ struct CommonMedicationsView: View {
     var body: some View {
         List {
             Section {
-                NavigationLink {
-                    DrugLibraryView()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "books.vertical.fill")
-                            .font(.title3)
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("药品库与说明书")
-                                .font(.headline)
-                            Text("管理本机 \(activeDrugCount) 种药品、导入表格与说明书 PDF")
-                                .font(.caption)
+                HStack(spacing: 12) {
+                    NavigationLink {
+                        DrugLibraryView()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: "books.vertical.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Text("药品库")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("\(activeDrugCount) 种药品与说明书")
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .concenterGlassCard(tint: .teal)
                     }
-                    .padding(.vertical, 4)
+                    .buttonStyle(.plain)
+
+                    NavigationLink {
+                        AdherenceHistoryView()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .background(.green.gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Text("服药依从性")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("打卡历史与统计")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .concenterGlassCard(tint: .green)
+                    }
+                    .buttonStyle(.plain)
                 }
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
             }
-            Section("提醒中的药品") {
+            Section("长期提醒") {
                 if active.isEmpty { ContentUnavailableView("还没有常用药", systemImage: "pills", description: Text("点击右上角 + 添加长期用药提醒")) }
                 ForEach(active) { schedule in scheduleRow(schedule) }
             }
@@ -1119,7 +1140,7 @@ struct CommonMedicationsView: View {
             if let error { Text(error).foregroundStyle(.red) }
         }
         .nativeGroupedListStyle()
-        .navigationTitle("常用药")
+        .navigationTitle("用药")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { showingAdd = true } label: { Label("添加提醒", systemImage: "plus") }
@@ -1546,9 +1567,9 @@ struct ConcentrationView: View {
 struct DrugLibraryView: View {
     private enum FilterMode: String, CaseIterable, Identifiable {
         case all = "全部"
-        case withPDF = "有说明书"
-        case withCurve = "有曲线模型"
-        case lowStock = "余药不足"
+        case withPDF = "说明书"
+        case withCurve = "曲线"
+        case lowStock = "低库存"
         var id: String { rawValue }
     }
 
@@ -1730,10 +1751,10 @@ struct DrugDetailView: View {
                         }
                     }
                     LabeledContent("低库存预警", value: "\((drug.lowStockThreshold ?? 5).formatted(.number.precision(.fractionLength(0...1))))")
-                    HStack(spacing: 12) {
-                        Button("补货 +10") { adjustStock(by: 10) }.buttonStyle(.bordered)
-                        Button("补货 +30") { adjustStock(by: 30) }.buttonStyle(.bordered)
-                        Button("-1") { adjustStock(by: -1) }.buttonStyle(.bordered)
+                    HStack(spacing: 10) {
+                        Button("补货 +10") { adjustStock(by: 10) }.concenterSecondaryButton()
+                        Button("补货 +30") { adjustStock(by: 30) }.concenterSecondaryButton()
+                        Button("-1") { adjustStock(by: -1) }.concenterSecondaryButton()
                     }
                     .font(.caption)
                 } else {
@@ -1981,12 +2002,12 @@ struct CustomCurveEditorView: View {
                             Button("从已上传说明书提取", systemImage: "doc.text.magnifyingglass") {
                                 extractFromPDF(path: pdfPath)
                             }
-                            .buttonStyle(.bordered)
+                            .concenterSecondaryButton()
                         }
                         Button("选择说明书 PDF", systemImage: "doc.badge.plus") {
                             showingPDFImporter = true
                         }
-                        .buttonStyle(.bordered)
+                        .concenterSecondaryButton()
                     }
                     .font(.caption)
 
@@ -2003,7 +2024,7 @@ struct CustomCurveEditorView: View {
                         }
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .concenterPrimaryButton()
                     .disabled(isGenerating || pkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } header: {
                     Text("说明书「药代动力学」文本")
@@ -2238,12 +2259,12 @@ struct DrugImporterView: View {
                 Image(systemName: "tablecells").font(.system(size: 40)).foregroundStyle(.teal)
                 Text(status).multilineTextAlignment(.center).padding(.horizontal)
                 if isImporting { ProgressView() }
-                Button("选择 CSV / XLSX 文件") { showingPicker = true }.buttonStyle(.borderedProminent).disabled(isImporting)
+                Button("选择 CSV / XLSX 文件") { showingPicker = true }.concenterPrimaryButton().disabled(isImporting)
                 if let templateURL {
                     ShareLink(item: templateURL) {
                         Label("导出药品库 XLSX 模板", systemImage: "square.and.arrow.up")
                     }
-                    .buttonStyle(.bordered)
+                    .concenterSecondaryButton()
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle("导入药品").toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
@@ -2473,8 +2494,12 @@ struct ProfileView: View {
                         .font(.system(size: 42))
                         .foregroundStyle(.teal.gradient)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Concenter")
-                            .font(.title3.weight(.bold))
+                        HStack(spacing: 6) {
+                            Text("Concenter")
+                                .font(.title3.weight(.bold))
+                            Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0")
+                                .concenterTag(color: .teal)
+                        }
                         Text("药品库 \(activeDrugCount) 种 · 长期提醒 \(activeScheduleCount) 条")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -3205,7 +3230,7 @@ struct BatchInstructionImportView: View {
                         Label(stagedFiles.isEmpty ? "选择多个说明书 PDF" : "重新选择 PDF 文件", systemImage: "doc.on.doc")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .concenterPrimaryButton()
                     .disabled(isImporting)
                 } footer: {
                     Text("可一次选择多份说明书 PDF，系统会按文件名自动匹配药品库中的商品名、通用名称或批准文号；你也可以手动调整对应药品。")
@@ -3252,7 +3277,7 @@ struct BatchInstructionImportView: View {
                             }
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .concenterPrimaryButton()
                         .disabled(isImporting || matchedCount == 0)
                     }
                 }
@@ -3477,7 +3502,7 @@ struct OnboardingView: View {
                         Button("上一步") {
                             withAnimation { step -= 1 }
                         }
-                        .buttonStyle(.bordered)
+                        .concenterSecondaryButton()
                     } else {
                         Button("跳过引导") {
                             onComplete()
@@ -3489,12 +3514,12 @@ struct OnboardingView: View {
                         Button("下一步") {
                             withAnimation { step += 1 }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .concenterPrimaryButton()
                     } else {
                         Button("保存并开始使用") {
                             saveAndFinish()
                         }
-                        .buttonStyle(.borderedProminent)
+                        .concenterPrimaryButton()
                     }
                 }
                 .padding()
@@ -3633,7 +3658,9 @@ struct OnboardingView: View {
             webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: pref.webDAVAutoSyncTime)
         }
         deepSeekKey = CredentialVault.load(account: "deepseek-api-key")
-        webDAVPassword = CredentialVault.load(account: "webdav-password")
+        let account = webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines) + "|" +
+            webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        webDAVPassword = account == "|" ? "" : CredentialVault.load(account: account)
     }
 
     private func saveAndFinish() {
@@ -3646,8 +3673,9 @@ struct OnboardingView: View {
             let trimmedURL = webDAVURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedUser = webDAVUsername.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedPath = webDAVRemotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if !webDAVPassword.isEmpty {
-                try CredentialVault.save(webDAVPassword, account: "webdav-password")
+            if !trimmedURL.isEmpty && !webDAVPassword.isEmpty {
+                let account = trimmedURL + "|" + trimmedUser
+                try CredentialVault.save(webDAVPassword, account: account)
             }
             let pref = preferences.first ?? LocalPreferences()
             let now = Date.now
@@ -3703,6 +3731,39 @@ private extension View {
             .background(.ultraThinMaterial, in: shape)
             .overlay(shape.stroke(tint.opacity(0.18), lineWidth: 1))
         #endif
+    }
+
+    @ViewBuilder func concenterPrimaryButton() -> some View {
+        #if os(iOS) || os(macOS)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            self.buttonStyle(.glassProminent).tint(.teal)
+        } else {
+            self.buttonStyle(.borderedProminent).tint(.teal)
+        }
+        #else
+        self.buttonStyle(.borderedProminent).tint(.teal)
+        #endif
+    }
+
+    @ViewBuilder func concenterSecondaryButton() -> some View {
+        #if os(iOS) || os(macOS)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            self.buttonStyle(.glass)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+        #else
+        self.buttonStyle(.bordered)
+        #endif
+    }
+
+    func concenterTag(color: Color) -> some View {
+        self
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
     }
 }
 

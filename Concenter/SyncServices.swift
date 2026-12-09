@@ -195,6 +195,17 @@ enum WebDAVSyncService {
                 throw error
             }
 
+            // When only second-precision Last-Modified was available, verify via read-back that no same-second
+            // concurrent writer overwrote our manifest; if overwritten, loop to re-merge.
+            if remote != nil && strongETag == nil {
+                if let verifyResult = try? await requestWithResponse(url: endpoint, method: "GET", username: config.username, password: config.password),
+                   let verified = try? JSONDecoder.sync.decode(SyncPackage.self, from: verifyResult.data),
+                   abs(verified.exportedAt.timeIntervalSince(manifest.exportedAt)) > 0.01 {
+                    if attempt < maxConflictRetries - 1 { continue }
+                    throw SyncError.message("WebDAV 远端文件在同秒内被其他设备并发修改，自动重试合并后仍未完成，请稍后再试。")
+                }
+            }
+
             let downloadedPDFCount: Int
             do { downloadedPDFCount = try await apply(merged, context: context, base: base, config: config) }
             catch {
