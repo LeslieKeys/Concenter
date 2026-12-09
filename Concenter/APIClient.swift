@@ -26,6 +26,17 @@ enum CSVDrugImporter {
                 .replacingOccurrences(of: "-", with: "")
         }
         let normalizedHeaders = headers.map(normalize)
+        let existing = try context.fetch(FetchDescriptor<LocalDrug>())
+        var importedByKey: [String: LocalDrug] = [:]
+        var seenExistingByKey: [String: LocalDrug] = [:]
+        func drugKey(_ name: String, _ tradeName: String?) -> String {
+            name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines) + "|" +
+                (tradeName ?? "").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for drug in existing where drug.deletedAt == nil {
+            let key = drugKey(drug.name, drug.tradeName)
+            if seenExistingByKey[key] == nil { seenExistingByKey[key] = drug }
+        }
         var imported = 0
         for cells in rows.dropFirst() {
             func value(_ hints: [String]) -> String? {
@@ -41,13 +52,45 @@ enum CSVDrugImporter {
             }
             guard let name = value(["产品名称", "通用名称", "药品名称", "名称", "name", "generic name", "product name", "drug name"]) else { continue }
             func number(_ hints: [String]) -> Double? { value(hints).flatMap(Double.init) }
-            context.insert(LocalDrug(name: name,
-                tradeName: value(["商品名", "trade name", "brand name"]), approvalNumber: value(["批准文号", "approval number", "approval no"]),
-                companyCN: value(["公司名称中文", "生产厂商", "manufacturer", "公司", "company"]), companyEN: value(["公司名称英文", "company en"]),
-                mahCN: value(["上市许可持有人中文", "许可持有人"]), mahEN: value(["上市许可持有人英文", "mah en"]),
-                dosageForm: value(["剂型", "dosage form", "form"]), specification: value(["规格", "specification", "strength"]),
-                drugCode: value(["药品编码", "drug code", "编码"]), drugCodeRemark: value(["编码备注", "code remark"]),
-                halflifeHours: number(["半衰期", "half-life", "halflife"]), tmaxHours: number(["达峰", "最高疗效", "tmax", "time to peak"])))
+            let tradeName = value(["商品名", "trade name", "brand name"])
+            let approvalNumber = value(["批准文号", "approval number", "approval no"])
+            let companyCN = value(["公司名称中文", "生产厂商", "manufacturer", "公司", "company"])
+            let companyEN = value(["公司名称英文", "生产厂商英文", "company en"])
+            let mahCN = value(["上市许可持有人中文", "上市许可持有人", "许可持有人"])
+            let mahEN = value(["上市许可持有人英文", "mah en"])
+            let dosageForm = value(["剂型", "dosage form", "form"])
+            let specification = value(["规格", "specification", "strength"])
+            let drugCode = value(["药品编码", "溯源编码", "drug code", "编码"])
+            let drugCodeRemark = value(["编码备注", "code remark"])
+            let halflifeHours = number(["半衰期", "half-life", "halflife"])
+            let tmaxHours = number(["达峰", "最高疗效", "tmax", "time to peak"])
+
+            let key = drugKey(name, tradeName)
+            if let match = importedByKey[key] ?? seenExistingByKey[key] {
+                if match.approvalNumber == nil { match.approvalNumber = approvalNumber }
+                if match.companyCN == nil { match.companyCN = companyCN }
+                if match.companyEN == nil { match.companyEN = companyEN }
+                if match.mahCN == nil { match.mahCN = mahCN }
+                if match.mahEN == nil { match.mahEN = mahEN }
+                if match.dosageForm == nil { match.dosageForm = dosageForm }
+                if match.specification == nil { match.specification = specification }
+                if match.drugCode == nil { match.drugCode = drugCode }
+                if match.drugCodeRemark == nil { match.drugCodeRemark = drugCodeRemark }
+                if match.halflifeHours == nil { match.halflifeHours = halflifeHours }
+                if match.tmaxHours == nil { match.tmaxHours = tmaxHours }
+                match.updatedAt = .now
+                importedByKey[key] = match
+            } else {
+                let drug = LocalDrug(
+                    name: name, tradeName: tradeName, approvalNumber: approvalNumber,
+                    companyCN: companyCN, companyEN: companyEN, mahCN: mahCN, mahEN: mahEN,
+                    dosageForm: dosageForm, specification: specification,
+                    drugCode: drugCode, drugCodeRemark: drugCodeRemark,
+                    halflifeHours: halflifeHours, tmaxHours: tmaxHours
+                )
+                context.insert(drug)
+                importedByKey[key] = drug
+            }
             imported += 1
         }
         do { try context.save() }

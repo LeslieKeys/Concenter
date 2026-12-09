@@ -27,6 +27,8 @@ import SwiftData
                     .task(id: ObjectIdentifier(container)) {
                         ReminderNotificationDelegate.shared.attach(container: container)
                         syncCoordinator.attach(container: container)
+                        try? await ReminderService.refresh(context: container.mainContext)
+                        await MedicationLiveActivityManager.syncUpcoming(context: container.mainContext)
                         await syncCoordinator.syncIfNeeded(context: container.mainContext)
                     }
             } else {
@@ -102,6 +104,13 @@ import SwiftData
             let url = URL(fileURLWithPath: storeURL.path + suffix)
             do { if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) } }
             catch { startupError = "无法清除本机数据库：\(error.localizedDescription)"; return }
+        }
+        let pdfDirectory = InstructionPDFStore.directory
+        if FileManager.default.fileExists(atPath: pdfDirectory.path) {
+            try? FileManager.default.removeItem(at: pdfDirectory)
+        }
+        Task {
+            await ReminderService.clearAllScheduledNotifications()
         }
         openStore()
     }

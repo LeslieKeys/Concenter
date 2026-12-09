@@ -56,6 +56,18 @@ enum ReminderService {
         catch { print("Reminder refresh failed: \(error.localizedDescription)") }
     }
 
+    /// Cancels all pending medication & snooze notifications and ends any active Live Activities.
+    @MainActor static func clearAllScheduledNotifications() async {
+        refreshGeneration += 1
+        let center = UNUserNotificationCenter.current()
+        let pending = await center.pendingNotificationRequests()
+        let ids = pending.map(\.identifier).filter { $0.hasPrefix("schedule-") || $0.hasPrefix("snooze-") }
+        if !ids.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: ids)
+        }
+        await MedicationLiveActivityManager.endAll()
+    }
+
     @MainActor static func refresh(context: ModelContext) async throws {
         registerCategories()
         refreshGeneration += 1
