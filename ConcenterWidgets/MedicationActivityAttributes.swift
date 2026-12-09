@@ -4,17 +4,13 @@ import ActivityKit
 
 nonisolated struct MedicationReminderAttributes: ActivityAttributes, Sendable {
     nonisolated struct ContentState: Codable, Hashable, Sendable {
+        var takenCount: Int
+        var totalCount: Int
+        var nextReminderTime: String
         var targetDate: Date
-        var isTaken: Bool
-        var takenAt: Date?
-        var remainingCountToday: Int
+        var isAllTaken: Bool
     }
 
-    var scheduleID: Int
-    var drugName: String
-    var dosage: String
-    var specification: String
-    var iconSymbol: String
-    var reminderTimeText: String
+    var dayKey: String
 }
 #endif

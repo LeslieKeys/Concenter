@@ -75,35 +75,9 @@ struct ContentView: View {
     }
 
     private func handleIncomingURL(_ url: URL) async {
-        guard url.scheme?.lowercased() == "concenter",
-              url.host?.lowercased() == "checkin",
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let idValue = components.queryItems?.first(where: { $0.name == "scheduleID" })?.value,
-              let scheduleID = Int(idValue) else { return }
+        guard url.scheme?.lowercased() == "concenter" else { return }
         selection = .calendar
-        do {
-            let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
-            guard let schedule = schedules.first(where: { $0.id == scheduleID && $0.deletedAt == nil }) else { return }
-            let logs = try modelContext.fetch(FetchDescriptor<LocalIntakeLog>())
-            let calendar = Calendar.current
-            let alreadyTakenToday = logs.contains {
-                $0.isTaken && $0.scheduleID == scheduleID && calendar.isDateInToday($0.date)
-            }
-            if !alreadyTakenToday {
-                let now = Date.now
-                let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: now))
-                log.capture(schedule)
-                modelContext.insert(log)
-                StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: modelContext)
-                try modelContext.save()
-                await MedicationLiveActivityManager.handleTaken(scheduleID: schedule.id, at: now, context: modelContext)
-            } else {
-                await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
-            }
-        } catch {
-            modelContext.rollback()
-            reminderError = error.localizedDescription
-        }
+        await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
     }
 
     private var mainInterface: some View {
@@ -267,39 +241,56 @@ struct CalendarView: View {
             }
             if !lowStockDrugs.isEmpty {
                 Section {
-                    ForEach(lowStockDrugs, id: \.id) { drug in
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("余药不足：\(drug.displayName)")
-                                    .font(.subheadline.weight(.medium))
-                                Text("当前剩余 \((drug.remainingStock ?? 0).formatted(.number.precision(.fractionLength(0...1))))，请及时复诊或补药")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(lowStockDrugs, id: \.id) { drug in
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .frame(width: 28, height: 28)
+                                    .background(.orange.opacity(0.14), in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("余药不足 · \(drug.displayName)")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("当前剩余 \((drug.remainingStock ?? 0).formatted(.number.precision(.fractionLength(0...1))))，请及时复诊或补药")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .concenterGlassCard(tint: .orange)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
                 }
             }
             Section {
                 if !todaysSchedules.isEmpty {
                     let takenCount = todaysSchedules.filter { activeLog(for: $0) != nil }.count
-                    VStack(alignment: .leading, spacing: 6) {
+                    let allDone = takenCount == todaysSchedules.count
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("已服 \(takenCount) / \(todaysSchedules.count)", systemImage: takenCount == todaysSchedules.count ? "checkmark.seal.fill" : "chart.pie.fill")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(takenCount == todaysSchedules.count ? .green : .teal)
+                            Label("已服 \(takenCount) / \(todaysSchedules.count)", systemImage: allDone ? "checkmark.seal.fill" : "pills.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(allDone ? .green : .teal)
                             Spacer()
-                            NavigationLink("依从性与历史") {
+                            NavigationLink {
                                 AdherenceHistoryView()
+                            } label: {
+                                Label("依从性与历史", systemImage: "chart.bar.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.teal)
                             }
-                            .font(.caption)
+                            .fixedSize()
                         }
                         ProgressView(value: Double(takenCount), total: Double(max(1, todaysSchedules.count)))
-                            .tint(takenCount == todaysSchedules.count ? .green : .teal)
+                            .tint(allDone ? .green : .teal)
                     }
-                    .padding(.vertical, 2)
+                    .padding(12)
+                    .concenterGlassCard(tint: allDone ? .green : .teal)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowBackground(Color.clear)
                 }
                 if isLoading { ProgressView().frame(maxWidth: .infinity) }
                 else if todaysSchedules.isEmpty { ContentUnavailableView("今天没有提醒", systemImage: "checkmark.circle") }
@@ -381,10 +372,9 @@ struct CalendarView: View {
                             editingSchedule = item
                         }
                         #if os(iOS)
-                        if isToday && active == nil {
-                            Button("在灵动岛显示", systemImage: "platter.filled.top.iphone") {
-                                let targetDate = selectedDate
-                                Task { await MedicationLiveActivityManager.pinToDynamicIsland(schedule: item, on: targetDate, context: modelContext) }
+                        if isToday && active == nil && MedicationLiveActivityManager.isEnabled {
+                            Button("在灵动岛显示今日提醒", systemImage: "platter.filled.top.iphone") {
+                                Task { await MedicationLiveActivityManager.pinTodaySummary(context: modelContext) }
                             }
                         }
                         #endif
@@ -425,6 +415,14 @@ struct CalendarView: View {
                     Button("添加当日临时用药", systemImage: "calendar.badge.plus") {
                         singleDayRequest = SingleDayMedicationRequest(date: selectedDate)
                     }
+                    #if os(iOS)
+                    if isToday && MedicationLiveActivityManager.isEnabled && !todaysSchedules.isEmpty {
+                        Divider()
+                        Button("在灵动岛显示今日提醒", systemImage: "platter.filled.top.iphone") {
+                            Task { await MedicationLiveActivityManager.pinTodaySummary(context: modelContext) }
+                        }
+                    }
+                    #endif
                 } label: {
                     Label("添加", systemImage: "plus")
                 }
@@ -586,7 +584,7 @@ struct CalendarView: View {
             error = nil
             await loadLogs()
             if calendar.isDateInToday(targetDate) {
-                await MedicationLiveActivityManager.handleTaken(scheduleID: schedule.id, at: actualDate, context: modelContext)
+                await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
             }
         } catch {
             modelContext.rollback()
@@ -961,12 +959,16 @@ struct ScheduleEditorView: View {
                     DatePicker("开始日期", selection: $startDate, displayedComponents: .date)
                     DatePicker("提醒时间", selection: $time, displayedComponents: .hourAndMinute)
                     HStack {
+                        let fullDayNames = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
                         ForEach(1...7, id: \.self) { day in
                             let isSelected = selectedDays.contains(day)
                             Button(dayLabels[day - 1]) { if isSelected { selectedDays.remove(day) } else { selectedDays.insert(day) } }
                                 .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
                                 .background(isSelected ? Color.teal : Color.secondary.opacity(0.12), in: Circle())
                                 .foregroundStyle(isSelected ? .white : .primary)
+                                .accessibilityLabel(fullDayNames[day - 1])
+                                .accessibilityValue(isSelected ? "已选" : "未选")
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }.buttonStyle(.plain)
                     Toggle("设置本机通知", isOn: $notifications)
@@ -1004,7 +1006,7 @@ struct ScheduleEditorView: View {
         do {
             var permissionGranted = true
             if notifications { permissionGranted = await ReminderService.requestPermission() }
-            let timeString = time.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+            let timeString = StockTracker.format24HourTime(time)
             let trimmedName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedSpec = specification.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedDosage = dosage.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1031,6 +1033,7 @@ struct ScheduleEditorView: View {
                 existing.updatedAt = .now
                 try modelContext.save()
                 try await ReminderService.refresh(context: modelContext)
+                await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
                 targetSchedule = existing
             } else {
                 let form = selectedDrug?.dosageForm ?? customDosageForm
@@ -1089,18 +1092,19 @@ struct CommonMedicationsView: View {
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "books.vertical.fill")
-                            .foregroundStyle(.teal)
-                            .frame(width: 34, height: 34)
-                            .background(.teal.opacity(0.12), in: Circle())
-                        VStack(alignment: .leading, spacing: 2) {
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        VStack(alignment: .leading, spacing: 3) {
                             Text("药品库与说明书")
-                                .fontWeight(.medium)
+                                .font(.headline)
                             Text("管理本机 \(activeDrugCount) 种药品、导入表格与说明书 PDF")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
                 }
             }
             Section("提醒中的药品") {
@@ -2453,49 +2457,74 @@ struct CaseEditorView: View {
 }
 
 struct ProfileView: View {
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+    @Query private var localSchedules: [LocalSchedule]
     @State private var showingOnboarding = false
+
+    private var activeDrugCount: Int { localDrugs.filter { $0.deletedAt == nil }.count }
+    private var activeScheduleCount: Int { localSchedules.filter { $0.deletedAt == nil && !$0.isArchived && !$0.isSingleDay }.count }
 
     var body: some View {
         List {
+            Section {
+                HStack(spacing: 14) {
+                    Image(systemName: "pills.circle.fill")
+                        .font(.system(size: 42))
+                        .foregroundStyle(.teal.gradient)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Concenter")
+                            .font(.title3.weight(.bold))
+                        Text("药品库 \(activeDrugCount) 种 · 长期提醒 \(activeScheduleCount) 条")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(14)
+                .concenterGlassCard(tint: .teal)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
+            }
             Section("药品与数据") {
                 NavigationLink {
                     DrugLibraryView()
                 } label: {
-                    Label("药品库与说明书", systemImage: "books.vertical")
+                    menuRow(title: "药品库与说明书", subtitle: "管理药品、导入表格与 PDF", symbol: "books.vertical.fill", color: .teal)
                 }
                 NavigationLink {
                     AdherenceHistoryView()
                 } label: {
-                    Label("打卡历史与依从性", systemImage: "checkmark.seal")
+                    menuRow(title: "打卡历史与依从性", subtitle: "7/30 天服药率与记录流水", symbol: "checkmark.seal.fill", color: .green)
                 }
                 NavigationLink {
                     LocalDataStatsView()
                 } label: {
-                    Label("本地数据量", systemImage: "internaldrive")
+                    menuRow(title: "本地数据量", subtitle: "数据库与说明书空间占用", symbol: "internaldrive.fill", color: .blue)
                 }
             }
             Section("提醒与同步") {
                 NavigationLink {
                     SyncSettingsView()
                 } label: {
-                    Label("通知、同步与 DeepSeek", systemImage: "arrow.triangle.2.circlepath")
+                    menuRow(title: "通知、灵动岛与同步", subtitle: "通知、灵动岛、WebDAV 与 DeepSeek", symbol: "arrow.triangle.2.circlepath.circle.fill", color: .indigo)
                 }
                 NavigationLink {
                     DataPrivacyView()
                 } label: {
-                    Label("数据与隐私", systemImage: "hand.raised")
+                    menuRow(title: "数据与隐私", subtitle: "本机优先与钥匙串凭据保护", symbol: "hand.raised.fill", color: .orange)
                 }
             }
             Section("帮助与关于") {
                 Button {
                     showingOnboarding = true
                 } label: {
-                    Label("新手引导与初始设置", systemImage: "sparkles")
+                    menuRow(title: "新手引导与初始设置", subtitle: "重新查看引导与权限配置", symbol: "sparkles", color: .purple)
                 }
+                .foregroundStyle(.primary)
                 NavigationLink {
                     AboutView()
                 } label: {
-                    Label("关于 Concenter", systemImage: "info.circle")
+                    menuRow(title: "关于 Concenter", subtitle: "版本与构建信息", symbol: "info.circle.fill", color: .gray)
                 }
             }
         }
@@ -2509,6 +2538,21 @@ struct ProfileView: View {
             .frame(minWidth: 520, minHeight: 620)
             #endif
         }
+    }
+
+    private func menuRow(title: String, subtitle: String, symbol: String, color: Color) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 32, height: 32)
+                .background(color.gradient, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.body.weight(.medium))
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -2572,7 +2616,7 @@ struct SyncSettingsView: View {
                         }
                     }
                 Text(MedicationLiveActivityManager.isSupportedOnDevice
-                     ? "开启后会在灵动岛和锁屏实时展示当日下一次待服药品与倒计时，点击即可一键打卡。"
+                     ? "开启后将在服药提醒前 1 小时起于灵动岛和锁屏实时展示今日「已服用/总药物」进度与倒计时（仅提醒，不直接打卡）。"
                      : "请在 iOS「设置 → Concenter → 实时活动」中允许实时活动，即可在灵动岛显示服药提醒。")
                     .font(.caption).foregroundStyle(.secondary)
                 #endif
@@ -3639,6 +3683,24 @@ private extension View {
         self.listStyle(.insetGrouped)
         #else
         self.listStyle(.inset)
+        #endif
+    }
+
+    @ViewBuilder func concenterGlassCard(tint: Color = .teal) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        #if os(iOS) || os(macOS)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            self
+                .glassEffect(.regular.tint(tint.opacity(0.14)), in: shape)
+        } else {
+            self
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(shape.stroke(tint.opacity(0.18), lineWidth: 1))
+        }
+        #else
+        self
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.stroke(tint.opacity(0.18), lineWidth: 1))
         #endif
     }
 }

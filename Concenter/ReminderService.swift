@@ -177,12 +177,22 @@ final class ReminderNotificationDelegate: NSObject, UNUserNotificationCenterDele
                 let context = container.mainContext
                 guard let schedules = try? context.fetch(FetchDescriptor<LocalSchedule>()),
                       let schedule = schedules.first(where: { $0.id == scheduleID && $0.deletedAt == nil }) else { return }
-                let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: .now))
+                let now = Date.now
+                let calendar = Calendar.current
+                let existingLogs = (try? context.fetch(FetchDescriptor<LocalIntakeLog>())) ?? []
+                let alreadyTakenToday = existingLogs.contains {
+                    $0.isTaken && $0.scheduleID == scheduleID && calendar.isDate($0.date, inSameDayAs: now)
+                }
+                guard !alreadyTakenToday else {
+                    Task { await MedicationLiveActivityManager.syncUpcoming(context: context) }
+                    return
+                }
+                let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: now))
                 log.capture(schedule)
                 context.insert(log)
                 StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: context)
                 try? context.save()
-                Task { await MedicationLiveActivityManager.handleTaken(scheduleID: schedule.id, at: .now, context: context) }
+                Task { await MedicationLiveActivityManager.syncUpcoming(context: context) }
             }
         }
     }

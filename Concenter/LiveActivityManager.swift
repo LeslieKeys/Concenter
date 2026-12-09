@@ -7,6 +7,11 @@ import ActivityKit
 @MainActor
 enum MedicationLiveActivityManager {
     private static let enabledKey = "concenter.liveActivityEnabled"
+    /// Activate Dynamic Island starting 1 hour before the next untaken medication reminder.
+    static let leadWindowSeconds: TimeInterval = 3600
+    /// Keep showing overdue untaken reminders for up to 3 hours past scheduled time.
+    static let overdueWindowSeconds: TimeInterval = 3 * 3600
+    private static var pendingLeadTask: Task<Void, Never>?
 
     static var isEnabled: Bool {
         get {
@@ -26,8 +31,18 @@ enum MedicationLiveActivityManager {
         #endif
     }
 
-    static func syncUpcoming(context: ModelContext) async {
+    /// Evaluates whether a reminder at `targetDate` should be shown on Dynamic Island at `now`
+    /// (within 1 hour before scheduled time, or overdue by up to 3 hours).
+    static func isWithinDisplayWindow(targetDate: Date, now: Date = .now) -> Bool {
+        let delta = targetDate.timeIntervalSince(now)
+        return delta <= leadWindowSeconds && delta >= -overdueWindowSeconds
+    }
+
+    static func syncUpcoming(context: ModelContext, forceShowToday: Bool = false) async {
         #if canImport(ActivityKit) && os(iOS)
+        pendingLeadTask?.cancel()
+        pendingLeadTask = nil
+
         guard isEnabled, ActivityAuthorizationInfo().areActivitiesEnabled else {
             await endAll()
             return
@@ -49,10 +64,17 @@ enum MedicationLiveActivityManager {
             (s.endDate == nil || s.endDate! >= todayString)
         }
 
+        let totalCount = todaysSchedules.count
+        guard totalCount > 0 else {
+            await endAll()
+            return
+        }
+
         let takenTodayScheduleIDs = Set(
             allLogs.filter { $0.isTaken && calendar.isDate($0.date, inSameDayAs: todayStart) }
                 .map(\.scheduleID)
         )
+        let takenCount = todaysSchedules.filter { takenTodayScheduleIDs.contains($0.id) }.count
 
         let untaken: [(schedule: LocalSchedule, date: Date)] = todaysSchedules.compactMap { s in
             guard !takenTodayScheduleIDs.contains(s.id) else { return nil }
@@ -62,59 +84,60 @@ enum MedicationLiveActivityManager {
             return (s, target)
         }.sorted { $0.date < $1.date }
 
-        guard !untaken.isEmpty else {
-            await endAll()
+        if untaken.isEmpty {
+            // All today's doses taken: show brief completion state if an activity is currently active, then dismiss.
+            for activity in Activity<MedicationReminderAttributes>.activities {
+                let doneState = MedicationReminderAttributes.ContentState(
+                    takenCount: totalCount,
+                    totalCount: totalCount,
+                    nextReminderTime: "已完成",
+                    targetDate: now,
+                    isAllTaken: true
+                )
+                await activity.end(
+                    ActivityContent(state: doneState, staleDate: nil),
+                    dismissalPolicy: .after(.now.addingTimeInterval(6))
+                )
+            }
             return
         }
 
-        // Prefer the earliest overdue dose within the past 3 hours, otherwise the next upcoming dose today.
-        let candidate = untaken.first(where: { $0.date >= now.addingTimeInterval(-3 * 3600) }) ?? untaken.first!
-        await show(
-            schedule: candidate.schedule,
-            targetDate: candidate.date,
-            remainingCountToday: untaken.count
-        )
-        #endif
-    }
-
-    static func pinToDynamicIsland(schedule: LocalSchedule, on date: Date, context: ModelContext) async {
-        #if canImport(ActivityKit) && os(iOS)
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let calendar = Calendar.current
-        let dayStart = calendar.startOfDay(for: date)
-        let parts = schedule.reminderTime.split(separator: ":").compactMap { Int($0) }
-        let targetDate: Date
-        if parts.count == 2,
-           let scheduled = calendar.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: dayStart) {
-            targetDate = scheduled
+        let candidate = untaken.first(where: { $0.date >= now.addingTimeInterval(-overdueWindowSeconds) }) ?? untaken.first!
+        if forceShowToday || isWithinDisplayWindow(targetDate: candidate.date, now: now) {
+            await upsertDailyActivity(
+                dayKey: todayString,
+                takenCount: takenCount,
+                totalCount: totalCount,
+                nextReminderTime: candidate.schedule.reminderTime,
+                targetDate: candidate.date
+            )
         } else {
-            targetDate = Date.now.addingTimeInterval(600)
+            await endAll()
+            // Schedule an in-process wakeup right at 1 hour before the next reminder while app is alive.
+            let activateAt = candidate.date.addingTimeInterval(-leadWindowSeconds)
+            let delay = activateAt.timeIntervalSince(now)
+            if delay > 1, delay <= 24 * 3600 {
+                let container = context.container
+                pendingLeadTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled else { return }
+                    await syncUpcoming(context: container.mainContext)
+                }
+            }
         }
-        await show(schedule: schedule, targetDate: targetDate, remainingCountToday: 1)
         #endif
     }
 
-    static func handleTaken(scheduleID: Int, at takenAt: Date, context: ModelContext) async {
-        #if canImport(ActivityKit) && os(iOS)
-        for activity in Activity<MedicationReminderAttributes>.activities where activity.attributes.scheduleID == scheduleID {
-            let doneState = MedicationReminderAttributes.ContentState(
-                targetDate: activity.content.state.targetDate,
-                isTaken: true,
-                takenAt: takenAt,
-                remainingCountToday: max(0, activity.content.state.remainingCountToday - 1)
-            )
-            await activity.end(
-                ActivityContent(state: doneState, staleDate: nil),
-                dismissalPolicy: .after(.now.addingTimeInterval(8))
-            )
-        }
-        // After marking taken, if another untaken reminder exists today, promote it to the Dynamic Island.
-        await syncUpcoming(context: context)
-        #endif
+    static func pinTodaySummary(context: ModelContext) async {
+        // Always honor app-level opt-out setting.
+        guard isEnabled, isSupportedOnDevice else { return }
+        await syncUpcoming(context: context, forceShowToday: true)
     }
 
     static func endAll() async {
         #if canImport(ActivityKit) && os(iOS)
+        pendingLeadTask?.cancel()
+        pendingLeadTask = nil
         for activity in Activity<MedicationReminderAttributes>.activities {
             await activity.end(nil, dismissalPolicy: .immediate)
         }
@@ -122,16 +145,23 @@ enum MedicationLiveActivityManager {
     }
 
     #if canImport(ActivityKit) && os(iOS)
-    private static func show(schedule: LocalSchedule, targetDate: Date, remainingCountToday: Int) async {
+    private static func upsertDailyActivity(
+        dayKey: String,
+        takenCount: Int,
+        totalCount: Int,
+        nextReminderTime: String,
+        targetDate: Date
+    ) async {
         let state = MedicationReminderAttributes.ContentState(
+            takenCount: takenCount,
+            totalCount: totalCount,
+            nextReminderTime: nextReminderTime,
             targetDate: targetDate,
-            isTaken: false,
-            takenAt: nil,
-            remainingCountToday: remainingCountToday
+            isAllTaken: takenCount >= totalCount
         )
-        let content = ActivityContent(state: state, staleDate: targetDate.addingTimeInterval(4 * 3600))
+        let content = ActivityContent(state: state, staleDate: targetDate.addingTimeInterval(overdueWindowSeconds))
 
-        if let existing = Activity<MedicationReminderAttributes>.activities.first(where: { $0.attributes.scheduleID == schedule.id }) {
+        if let existing = Activity<MedicationReminderAttributes>.activities.first(where: { $0.attributes.dayKey == dayKey }) {
             await existing.update(content)
             for other in Activity<MedicationReminderAttributes>.activities where other.id != existing.id {
                 await other.end(nil, dismissalPolicy: .immediate)
@@ -143,14 +173,7 @@ enum MedicationLiveActivityManager {
             await existing.end(nil, dismissalPolicy: .immediate)
         }
 
-        let attributes = MedicationReminderAttributes(
-            scheduleID: schedule.id,
-            drugName: schedule.drugName,
-            dosage: schedule.dosage,
-            specification: schedule.specification,
-            iconSymbol: DosageFormIcon.symbol(schedule.icon),
-            reminderTimeText: schedule.reminderTime
-        )
+        let attributes = MedicationReminderAttributes(dayKey: dayKey)
         _ = try? Activity<MedicationReminderAttributes>.request(
             attributes: attributes,
             content: content,

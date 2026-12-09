@@ -270,29 +270,33 @@ struct AppSettings {
 }
 
 enum StockTracker {
-    /// Extracts the numeric count to deduct/restore from a dosage string (e.g., "1 片" -> 1, "半片" -> 0.5, "2粒" -> 2).
-    static func doseUnits(from dosage: String?) -> Double {
-        guard let dosage, !dosage.isEmpty else { return 1 }
+    /// Parses the numeric dose quantity from a dosage string (e.g., "2片/次" -> 2, "半片" -> 0.5).
+    /// Returns `nil` when unparseable so stock is never silently corrupted by assuming 1 unit.
+    static func doseUnits(from dosage: String?) -> Double? {
+        guard let dosage, !dosage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         if let parsed = DoseAmount.parse(dosage) {
             return parsed.value
         }
-        let cleaned = dosage.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "半", with: "0.5")
-        if let token = cleaned.split(whereSeparator: { !$0.isNumber && $0 != "." }).first,
-           let val = Double(token), val.isFinite, val > 0 {
-            return val
-        }
-        return 1
+        return nil
     }
 
-    static func adjustStock(forDrugID drugID: Int?, dosage: String?, deltaSign: Double, context: ModelContext) {
-        guard let drugID else { return }
+    @discardableResult
+    static func adjustStock(forDrugID drugID: Int?, dosage: String?, deltaSign: Double, context: ModelContext) -> Bool {
+        guard let drugID, let amount = doseUnits(from: dosage) else { return false }
         guard let drugs = try? context.fetch(FetchDescriptor<LocalDrug>()),
               let drug = drugs.first(where: { $0.id == drugID && $0.deletedAt == nil }),
-              let current = drug.remainingStock, current.isFinite else { return }
-        let amount = doseUnits(from: dosage)
+              let current = drug.remainingStock, current.isFinite else { return false }
         let updated = max(0, ((current + deltaSign * amount) * 100).rounded() / 100)
         drug.remainingStock = updated
         drug.updatedAt = .now
+        return true
+    }
+
+    /// Formats a Date into a locale-independent 24-hour "HH:mm" string (safe under 12-hour locales).
+    static func format24HourTime(_ date: Date, calendar: Calendar = .current) -> String {
+        let components = calendar.dateComponents([.hour, .minute], from: date)
+        let hour = min(max(components.hour ?? 0, 0), 23)
+        let minute = min(max(components.minute ?? 0, 0), 59)
+        return String(format: "%02d:%02d", hour, minute)
     }
 }

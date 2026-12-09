@@ -172,6 +172,9 @@ enum WebDAVSyncService {
                 putHeaders["If-Match"] = strongETag
             } else if let remoteLastModified {
                 putHeaders["If-Unmodified-Since"] = remoteLastModified
+            } else {
+                let reason = hadWeakETag ? "服务器仅返回弱 ETag 且缺少 Last-Modified" : "服务器未返回 ETag 或 Last-Modified"
+                throw SyncError.message("WebDAV 并发保护已中止上传：\(reason)，无法校验远端是否被其他设备修改。请使用支持强 ETag 或 Last-Modified 的 WebDAV 服务，或改用「从 WebDAV 读取」。")
             }
 
             do {
@@ -202,13 +205,8 @@ enum WebDAVSyncService {
             if uploadedPDFCount > 0 { notes.append("上传 \(uploadedPDFCount) 份 PDF") }
             if downloadedPDFCount > 0 { notes.append("下载 \(downloadedPDFCount) 份 PDF") }
             if remote != nil && strongETag == nil {
-                if remoteLastModified != nil {
-                    let reason = hadWeakETag ? "服务器仅返回弱 ETag" : "服务器未返回 ETag"
-                    notes.append("\(reason)，已降级为秒级 Last-Modified 校验")
-                } else {
-                    let reason = hadWeakETag ? "服务器仅返回弱 ETag 且无 Last-Modified" : "服务器未返回 ETag/Last-Modified"
-                    notes.append("\(reason)，未启用并发校验")
-                }
+                let reason = hadWeakETag ? "服务器仅返回弱 ETag" : "服务器未返回 ETag"
+                notes.append("\(reason)，已降级为秒级 Last-Modified 校验")
             }
             let timestamp = merged.exportedAt.formatted(date: .abbreviated, time: .shortened)
             return notes.isEmpty ? timestamp : "\(timestamp)（\(notes.joined(separator: "；"))）"
@@ -452,12 +450,13 @@ enum WebDAVSyncService {
                 if let currentPath = existing?.instructionPDFURL,
                    FileManager.default.fileExists(atPath: currentPath),
                    URL(fileURLWithPath: currentPath).lastPathComponent == leaf
-                       || URL(fileURLWithPath: currentPath).lastPathComponent == "\(item.id)-\(leaf)"
-                       || leaf == "\(item.id)-\(URL(fileURLWithPath: currentPath).lastPathComponent)" {
+                       || URL(fileURLWithPath: currentPath).lastPathComponent.hasSuffix("-\(leaf)")
+                       || leaf.hasSuffix("-\(URL(fileURLWithPath: currentPath).lastPathComponent)") {
                     pdfPath = currentPath
                 } else if let data = try await downloadRemotePDF(filename: filename, inlinePDFs: package.pdfs, base: base, config: config) {
                     try FileManager.default.createDirectory(at: pdfDirectory, withIntermediateDirectories: true)
-                    let url = pdfDirectory.appendingPathComponent(leaf)
+                    // Always write to a brand-new unique path so rollback never deletes an existing referenced PDF.
+                    let url = pdfDirectory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
                     try data.write(to: url, options: .atomic)
                     filesCreated.append(url.path)
                     downloadedPDFCount += 1
@@ -564,7 +563,8 @@ enum WebDAVSyncService {
                let data = try await downloadRemotePDF(filename: filename, inlinePDFs: package.pdfs, base: base, config: config) {
                 try FileManager.default.createDirectory(at: pdfDirectory, withIntermediateDirectories: true)
                 let leaf = URL(fileURLWithPath: filename).lastPathComponent
-                let url = pdfDirectory.appendingPathComponent(leaf)
+                // Always write to a brand-new unique path so rollback never deletes an existing referenced PDF.
+                let url = pdfDirectory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
                 try data.write(to: url, options: .atomic)
                 filesCreated.append(url.path)
                 pdfPath = url.path

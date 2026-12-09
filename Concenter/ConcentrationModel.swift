@@ -156,14 +156,24 @@ struct DoseAmount: Equatable {
     let unit: String
 
     static func parse(_ text: String) -> DoseAmount? {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased().replacingOccurrences(of: "半", with: "0.5")
-        let pattern = #"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:\s*/\s*([0-9]+(?:\.[0-9]+)?))?\s*(mg|g|μg|µg|ug|mcg|毫克|克|微克|ml|毫升|片|粒|颗|袋|滴)?$"#
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "半", with: "0.5")
+            .replacingOccurrences(of: "每次", with: "")
+            .replacingOccurrences(of: "一次", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip common Chinese/English frequency suffixes like "/次", "/日", "每次", "每剂"
+        for suffix in ["/次", "／次", "/剂", "／剂", "每回", "每顿"] {
+            if cleaned.hasSuffix(suffix) {
+                cleaned = String(cleaned.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let pattern = #"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:\s*/\s*([0-9]+(?:\.[0-9]+)?))?\s*(mg|g|μg|µg|ug|mcg|毫克|克|微克|ml|毫升|片|粒|颗|袋|滴|喷|吸|支|包|丸)?$"#
         guard let expression = try? NSRegularExpression(pattern: pattern),
-              let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+              let match = expression.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)) else { return nil }
         func part(_ index: Int) -> String {
-            guard let range = Range(match.range(at: index), in: text) else { return "" }
-            return String(text[range])
+            guard let range = Range(match.range(at: index), in: cleaned) else { return "" }
+            return String(cleaned[range])
         }
         guard let numerator = Double(part(1)) else { return nil }
         let denominator = part(2).isEmpty ? 1 : Double(part(2)) ?? 0
