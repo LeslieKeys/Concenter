@@ -10,7 +10,7 @@ cd "$ROOT_DIR"
 REMOTE_URL="$(git remote get-url origin)"
 SCHEME="$(echo "$REMOTE_URL" | sed -E 's#^([a-zA-Z]+)://.*#\1#')"
 HOST_PORT="$(echo "$REMOTE_URL" | sed -E 's#^[a-zA-Z]+://([^/]+)/.*#\1#')"
-REPO_PATH="$(echo "$REMOTE_URL" | sed -E 's#^[a-zA-Z]+://[^/]+/(.+?)(?:\.git)?$#\1#' | sed 's/\.git$//')"
+REPO_PATH="$(echo "$REMOTE_URL" | sed -E 's#^[a-zA-Z]+://[^/]+/(.+)$#\1#' | sed 's/\.git$//')"
 
 # Resolve credentials via git credential fill (no hardcoded tokens)
 CRED_OUT="$(printf "protocol=%s\nhost=%s\n\n" "$SCHEME" "$HOST_PORT" | git credential fill 2>/dev/null || true)"
