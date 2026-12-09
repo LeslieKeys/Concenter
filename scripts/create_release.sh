@@ -104,7 +104,40 @@ HTTP_BODY="$(echo "$HTTP_RESP" | sed '$d')"
 
 if [[ "$HTTP_CODE" -ge 200 && "$HTTP_CODE" -lt 300 ]]; then
   echo "Release created successfully (HTTP $HTTP_CODE)."
-  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print("Release URL:", d.get("html_url",""))' <<< "$HTTP_BODY" 2>/dev/null || true
+  RELEASE_ID="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("id",""))' <<< "$HTTP_BODY" 2>/dev/null || true)"
+  RELEASE_URL="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("html_url",""))' <<< "$HTTP_BODY" 2>/dev/null || true)"
+  echo "Release URL: ${RELEASE_URL}"
+
+  IPA_PATH="${IPA_PATH:-$ROOT_DIR/build/iOS27/Concenter.ipa}"
+  if [[ -n "$RELEASE_ID" && -f "$IPA_PATH" ]]; then
+    ASSET_NAME="$(python3 - "$ROOT_DIR" <<'PY'
+import re, sys
+text = open(f"{sys.argv[1]}/Concenter.xcodeproj/project.xcproj", encoding="utf-8").read()
+ver = (re.search(r'"MARKETING_VERSION"\s*:\s*"([^"]+)"', text) or [None, "1.2.0"])[1]
+bld = (re.search(r'"CURRENT_PROJECT_VERSION"\s*:\s*"([^"]+)"', text) or [None, "0"])[1]
+print(f"Concenter-v{ver}-build.{bld}.ipa")
+PY
+)"
+    UPLOAD_URL="${SCHEME}://${HOST_PORT}/api/v1/repos/${REPO_PATH}/releases/${RELEASE_ID}/assets?name=${ASSET_NAME}"
+    UPLOAD_RESP="$(curl -4 -sS --max-time 120 -w "\n%{http_code}" \
+      -u "${GIT_USER}:${GIT_PASS}" \
+      -H "Accept: application/json" \
+      -X POST \
+      -F "attachment=@${IPA_PATH}" \
+      "$UPLOAD_URL")"
+    UPLOAD_CODE="$(echo "$UPLOAD_RESP" | tail -n 1)"
+    UPLOAD_BODY="$(echo "$UPLOAD_RESP" | sed '$d')"
+    if [[ "$UPLOAD_CODE" -ge 200 && "$UPLOAD_CODE" -lt 300 ]]; then
+      DL_URL="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("browser_download_url",""))' <<< "$UPLOAD_BODY" 2>/dev/null || true)"
+      echo "Uploaded IPA asset: ${ASSET_NAME} (HTTP ${UPLOAD_CODE})"
+      [[ -n "$DL_URL" ]] && echo "Asset URL: ${DL_URL}"
+    else
+      echo "IPA asset upload returned HTTP ${UPLOAD_CODE}: ${UPLOAD_BODY}" >&2
+      exit 1
+    fi
+  else
+    echo "Skipping IPA attachment: IPA not found at ${IPA_PATH}" >&2
+  fi
 else
   echo "Release API returned HTTP $HTTP_CODE: $HTTP_BODY" >&2
   exit 1
