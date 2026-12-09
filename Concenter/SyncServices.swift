@@ -18,7 +18,7 @@ struct SyncDrug: Codable {
     var id: Int; var name: String; var tradeName: String?; var approvalNumber: String?
     var companyCN: String?; var companyEN: String?; var mahCN: String?; var mahEN: String?
     var dosageForm: String?; var specification: String?; var drugCode: String?; var drugCodeRemark: String?
-    var halflifeHours: Double?; var tmaxHours: Double?; var pdfFilename: String?; var customCurveJSON: String? = nil; var updatedAt: Date
+    var halflifeHours: Double?; var tmaxHours: Double?; var pdfFilename: String?; var customCurveJSON: String? = nil; var remainingStock: Double? = nil; var lowStockThreshold: Double? = nil; var updatedAt: Date
     var deletedAt: Date? = nil
 }
 struct SyncSchedule: Codable {
@@ -357,7 +357,7 @@ enum WebDAVSyncService {
                             companyCN: drug.companyCN, companyEN: drug.companyEN, mahCN: drug.mahCN, mahEN: drug.mahEN,
                             dosageForm: drug.dosageForm, specification: drug.specification, drugCode: drug.drugCode,
                             drugCodeRemark: drug.drugCodeRemark, halflifeHours: drug.halflifeHours,
-                             tmaxHours: drug.tmaxHours, pdfFilename: pdfFilename, customCurveJSON: drug.customCurveJSON, updatedAt: drug.updatedAt, deletedAt: drug.deletedAt)
+                             tmaxHours: drug.tmaxHours, pdfFilename: pdfFilename, customCurveJSON: drug.customCurveJSON, remainingStock: drug.remainingStock, lowStockThreshold: drug.lowStockThreshold, updatedAt: drug.updatedAt, deletedAt: drug.deletedAt)
         }
         let package = SyncPackage(formatVersion: 2, exportedAt: .now, drugs: syncDrugs,
             schedules: schedules.map { SyncSchedule(id: $0.id, drugID: $0.drugID, drugName: $0.drugName, specification: $0.specification,
@@ -474,20 +474,21 @@ enum WebDAVSyncService {
             }
             let values = (name: item.name, trade: item.tradeName, approval: item.approvalNumber, company: item.companyCN,
                 companyEN: item.companyEN, mah: item.mahCN, mahEN: item.mahEN, form: item.dosageForm, specification: item.specification,
-                code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfPath, customCurve: item.customCurveJSON, date: item.updatedAt)
+                code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfPath, customCurve: item.customCurveJSON, stock: item.remainingStock, lowStock: item.lowStockThreshold, date: item.updatedAt)
             if let drug = currentDrugs.first(where: { $0.id == item.id }) {
                 let previousPDFPath = drug.instructionPDFURL
                 drug.name = values.name; drug.tradeName = values.trade; drug.approvalNumber = values.approval; drug.companyCN = values.company
                 drug.companyEN = values.companyEN; drug.mahCN = values.mah; drug.mahEN = values.mahEN; drug.dosageForm = values.form
                 drug.specification = values.specification; drug.drugCode = values.code; drug.drugCodeRemark = values.remark
-                drug.halflifeHours = values.half; drug.tmaxHours = values.peak; drug.instructionPDFURL = values.pdf; drug.customCurveJSON = values.customCurve; drug.updatedAt = values.date
+                drug.halflifeHours = values.half; drug.tmaxHours = values.peak; drug.instructionPDFURL = values.pdf; drug.customCurveJSON = values.customCurve
+                drug.remainingStock = values.stock; drug.lowStockThreshold = values.lowStock; drug.updatedAt = values.date
                 drug.deletedAt = nil
                 if let previousPDFPath, previousPDFPath != values.pdf { filesToDelete.append(previousPDFPath) }
             } else {
                 context.insert(LocalDrug(id: item.id, name: values.name, tradeName: values.trade, approvalNumber: values.approval,
                     companyCN: values.company, companyEN: values.companyEN, mahCN: values.mah, mahEN: values.mahEN, dosageForm: values.form,
                     specification: values.specification, drugCode: values.code, drugCodeRemark: values.remark, halflifeHours: values.half,
-                    tmaxHours: values.peak, instructionPDFURL: values.pdf, customCurveJSON: values.customCurve, updatedAt: values.date))
+                    tmaxHours: values.peak, instructionPDFURL: values.pdf, customCurveJSON: values.customCurve, remainingStock: values.stock, lowStockThreshold: values.lowStock, updatedAt: values.date))
             }
         }
         let currentSchedules = try context.fetch(FetchDescriptor<LocalSchedule>())
@@ -577,14 +578,17 @@ enum WebDAVSyncService {
                 drug.mahEN = item.mahEN; drug.dosageForm = item.dosageForm; drug.specification = item.specification
                 drug.drugCode = item.drugCode; drug.drugCodeRemark = item.drugCodeRemark
                 drug.halflifeHours = item.halflifeHours; drug.tmaxHours = item.tmaxHours
-                drug.instructionPDFURL = pdfPath; drug.customCurveJSON = item.customCurveJSON; drug.updatedAt = item.updatedAt; drug.deletedAt = item.deletedAt
+                drug.instructionPDFURL = pdfPath; drug.customCurveJSON = item.customCurveJSON
+                drug.remainingStock = item.remainingStock; drug.lowStockThreshold = item.lowStockThreshold
+                drug.updatedAt = item.updatedAt; drug.deletedAt = item.deletedAt
             } else {
                 let drug = LocalDrug(
                     id: item.id, name: item.name, tradeName: item.tradeName, approvalNumber: item.approvalNumber,
                     companyCN: item.companyCN, companyEN: item.companyEN, mahCN: item.mahCN, mahEN: item.mahEN,
                     dosageForm: item.dosageForm, specification: item.specification, drugCode: item.drugCode,
                     drugCodeRemark: item.drugCodeRemark, halflifeHours: item.halflifeHours, tmaxHours: item.tmaxHours,
-                    instructionPDFURL: pdfPath, customCurveJSON: item.customCurveJSON, updatedAt: item.updatedAt
+                    instructionPDFURL: pdfPath, customCurveJSON: item.customCurveJSON,
+                    remainingStock: item.remainingStock, lowStockThreshold: item.lowStockThreshold, updatedAt: item.updatedAt
                 )
                 drug.deletedAt = item.deletedAt
                 context.insert(drug)

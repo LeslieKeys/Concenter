@@ -18,6 +18,8 @@ import SwiftData
     var tmaxHours: Double?
     var instructionPDFURL: String?
     var customCurveJSON: String? = nil
+    var remainingStock: Double? = nil
+    var lowStockThreshold: Double? = nil
     var updatedAt: Date
     var deletedAt: Date? = nil
 
@@ -25,17 +27,24 @@ import SwiftData
          companyCN: String? = nil, companyEN: String? = nil, mahCN: String? = nil, mahEN: String? = nil,
          dosageForm: String? = nil, specification: String? = nil, drugCode: String? = nil, drugCodeRemark: String? = nil,
          halflifeHours: Double? = nil, tmaxHours: Double? = nil, instructionPDFURL: String? = nil,
-         customCurveJSON: String? = nil, updatedAt: Date = .now) {
+         customCurveJSON: String? = nil, remainingStock: Double? = nil, lowStockThreshold: Double? = nil,
+         updatedAt: Date = .now) {
         self.id = id; self.name = name; self.tradeName = tradeName; self.approvalNumber = approvalNumber
         self.companyCN = companyCN; self.companyEN = companyEN; self.mahCN = mahCN; self.mahEN = mahEN
         self.dosageForm = dosageForm; self.specification = specification; self.drugCode = drugCode
         self.drugCodeRemark = drugCodeRemark; self.halflifeHours = halflifeHours; self.tmaxHours = tmaxHours
         self.instructionPDFURL = instructionPDFURL; self.customCurveJSON = customCurveJSON
+        self.remainingStock = remainingStock; self.lowStockThreshold = lowStockThreshold
         self.updatedAt = updatedAt
     }
 
     var displayName: String { [name, tradeName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
     var customCurve: CustomPKCurve? { CustomPKCurve.decode(from: customCurveJSON) }
+    var isLowStock: Bool {
+        guard let stock = remainingStock, stock.isFinite else { return false }
+        let threshold = (lowStockThreshold?.isFinite == true && (lowStockThreshold ?? 0) >= 0) ? (lowStockThreshold ?? 5) : 5
+        return stock <= threshold
+    }
 }
 
 @Model final class LocalSchedule {
@@ -203,6 +212,8 @@ enum DosageFormIcon {
     var tmaxHours: Double?
     var instructionPDFURL: String?
     var customCurveJSON: String?
+    var remainingStock: Double?
+    var lowStockThreshold: Double?
 
     enum CodingKeys: String, CodingKey {
         case id, name, specification
@@ -219,11 +230,18 @@ enum DosageFormIcon {
         case tmaxHours = "tmax_hours"
         case instructionPDFURL = "instruction_pdf_url"
         case customCurveJSON = "custom_curve_json"
+        case remainingStock = "remaining_stock"
+        case lowStockThreshold = "low_stock_threshold"
     }
 
     var displayName: String { [name, tradeName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
     var customCurve: CustomPKCurve? { CustomPKCurve.decode(from: customCurveJSON) }
     var hasCurveModel: Bool { customCurve != nil || ((halflifeHours ?? 0) > 0 && (tmaxHours ?? 0) > 0) }
+    var isLowStock: Bool {
+        guard let stock = remainingStock, stock.isFinite else { return false }
+        let threshold = (lowStockThreshold?.isFinite == true && (lowStockThreshold ?? 0) >= 0) ? (lowStockThreshold ?? 5) : 5
+        return stock <= threshold
+    }
 
     init(local: LocalDrug) {
         id = local.id; name = local.name; tradeName = local.tradeName; approvalNumber = local.approvalNumber
@@ -231,19 +249,50 @@ enum DosageFormIcon {
         dosageForm = local.dosageForm; specification = local.specification; drugCode = local.drugCode
         drugCodeRemark = local.drugCodeRemark; halflifeHours = local.halflifeHours; tmaxHours = local.tmaxHours
         instructionPDFURL = local.instructionPDFURL; customCurveJSON = local.customCurveJSON
+        remainingStock = local.remainingStock; lowStockThreshold = local.lowStockThreshold
     }
 
     init(id: Int, name: String, tradeName: String? = nil, approvalNumber: String? = nil,
          companyCN: String? = nil, dosageForm: String? = nil, specification: String? = nil,
-         halflifeHours: Double? = nil, tmaxHours: Double? = nil, customCurveJSON: String? = nil) {
+         halflifeHours: Double? = nil, tmaxHours: Double? = nil, customCurveJSON: String? = nil,
+         remainingStock: Double? = nil, lowStockThreshold: Double? = nil) {
         self.id = id; self.name = name; self.tradeName = tradeName; self.approvalNumber = approvalNumber
         self.companyCN = companyCN; self.dosageForm = dosageForm; self.specification = specification
         self.halflifeHours = halflifeHours; self.tmaxHours = tmaxHours
         self.companyEN = nil; self.mahCN = nil; self.mahEN = nil; self.drugCode = nil
         self.drugCodeRemark = nil; self.instructionPDFURL = nil; self.customCurveJSON = customCurveJSON
+        self.remainingStock = remainingStock; self.lowStockThreshold = lowStockThreshold
     }
 }
 
 struct AppSettings {
     var notificationsEnabled: Bool
+}
+
+enum StockTracker {
+    /// Extracts the numeric count to deduct/restore from a dosage string (e.g., "1 片" -> 1, "半片" -> 0.5, "2粒" -> 2).
+    static func doseUnits(from dosage: String?) -> Double {
+        guard let dosage, !dosage.isEmpty else { return 1 }
+        if let parsed = DoseAmount.parse(dosage) {
+            return parsed.value
+        }
+        let cleaned = dosage.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "半", with: "0.5")
+        if let token = cleaned.split(whereSeparator: { !$0.isNumber && $0 != "." }).first,
+           let val = Double(token), val.isFinite, val > 0 {
+            return val
+        }
+        return 1
+    }
+
+    static func adjustStock(forDrugID drugID: Int?, dosage: String?, deltaSign: Double, context: ModelContext) {
+        guard let drugID else { return }
+        guard let drugs = try? context.fetch(FetchDescriptor<LocalDrug>()),
+              let drug = drugs.first(where: { $0.id == drugID && $0.deletedAt == nil }),
+              let current = drug.remainingStock, current.isFinite else { return }
+        let amount = doseUnits(from: dosage)
+        let updated = max(0, ((current + deltaSign * amount) * 100).rounded() / 100)
+        drug.remainingStock = updated
+        drug.updatedAt = .now
+    }
 }

@@ -170,6 +170,7 @@ struct CalendarView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalSchedule.reminderTime) private var localSchedules: [LocalSchedule]
     @Query private var localLogs: [LocalIntakeLog]
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     @State private var selectedDate = Calendar.current.startOfDay(for: .now)
     @State private var showingAdd = false
     @State private var editingSchedule: LocalSchedule?
@@ -211,6 +212,15 @@ struct CalendarView: View {
         return (latest, matches.count)
     }
 
+    private var drugsByID: [Int: LocalDrug] {
+        Dictionary(localDrugs.filter { $0.deletedAt == nil }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var lowStockDrugs: [LocalDrug] {
+        let scheduledIDs = Set(localSchedules.filter { $0.deletedAt == nil && !$0.isArchived }.compactMap(\.drugID))
+        return localDrugs.filter { $0.deletedAt == nil && $0.isLowStock && (scheduledIDs.isEmpty || scheduledIDs.contains($0.id)) }
+    }
+
     var body: some View {
         List {
             Section {
@@ -219,11 +229,47 @@ struct CalendarView: View {
                     .labelsHidden()
                     .onChange(of: selectedDate) { _, _ in Task { await loadLogs() } }
             }
-            Section("\(selectedDate.formatted(date: .complete, time: .omitted)) · 提醒") {
+            if !lowStockDrugs.isEmpty {
+                Section {
+                    ForEach(lowStockDrugs, id: \.id) { drug in
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("余药不足：\(drug.displayName)")
+                                    .font(.subheadline.weight(.medium))
+                                Text("当前剩余 \((drug.remainingStock ?? 0).formatted(.number.precision(.fractionLength(0...1))))，请及时复诊或补药")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            Section {
+                if !todaysSchedules.isEmpty {
+                    let takenCount = todaysSchedules.filter { activeLog(for: $0) != nil }.count
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label("已服 \(takenCount) / \(todaysSchedules.count)", systemImage: takenCount == todaysSchedules.count ? "checkmark.seal.fill" : "chart.pie.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(takenCount == todaysSchedules.count ? .green : .teal)
+                            Spacer()
+                            NavigationLink("依从性与历史") {
+                                AdherenceHistoryView()
+                            }
+                            .font(.caption)
+                        }
+                        ProgressView(value: Double(takenCount), total: Double(max(1, todaysSchedules.count)))
+                            .tint(takenCount == todaysSchedules.count ? .green : .teal)
+                    }
+                    .padding(.vertical, 2)
+                }
                 if isLoading { ProgressView().frame(maxWidth: .infinity) }
                 else if todaysSchedules.isEmpty { ContentUnavailableView("今天没有提醒", systemImage: "checkmark.circle") }
                 ForEach(todaysSchedules) { item in
                     let active = activeLog(for: item)
+                    let linkedDrug = item.drugID.flatMap { drugsByID[$0] }
                     HStack(spacing: 12) {
                         Image(systemName: DosageFormIcon.symbol(item.icon)).foregroundStyle(.teal).frame(width: 34, height: 34).background(.teal.opacity(0.1), in: Circle())
                         VStack(alignment: .leading, spacing: 3) {
@@ -236,6 +282,14 @@ struct CalendarView: View {
                                         .padding(.vertical, 2)
                                         .background(.teal.opacity(0.14), in: Capsule())
                                         .foregroundStyle(.teal)
+                                }
+                                if linkedDrug?.isLowStock == true {
+                                    Text("余药不足")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.orange.opacity(0.16), in: Capsule())
+                                        .foregroundStyle(.orange)
                                 }
                             }
                             Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")").font(.caption).foregroundStyle(.secondary)
@@ -306,6 +360,8 @@ struct CalendarView: View {
                         }
                     }
                 }
+            } header: {
+                Text("\(selectedDate.formatted(date: .complete, time: .omitted)) · 提醒")
             }
             if let error { Section { Text(error).foregroundStyle(.red) } }
         }
@@ -480,6 +536,7 @@ struct CalendarView: View {
             let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: actualDate))
             log.capture(schedule)
             modelContext.insert(log)
+            StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: modelContext)
             try modelContext.save()
             error = nil
             await loadLogs()
@@ -496,6 +553,13 @@ struct CalendarView: View {
             guard let target = try modelContext.fetch(descriptor).first, target.isTaken else { return }
             target.status = LocalIntakeLog.statusCancelled
             target.updatedAt = .now
+            let fallbackSchedule = localSchedules.first(where: { $0.id == target.scheduleID })
+            StockTracker.adjustStock(
+                forDrugID: target.drugID ?? fallbackSchedule?.drugID,
+                dosage: target.dosage ?? fallbackSchedule?.dosage,
+                deltaSign: 1,
+                context: modelContext
+            )
             try modelContext.save()
             error = nil
             await loadLogs()
@@ -705,6 +769,7 @@ private struct SingleDayMedicationSheet: View {
                 let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: actualDate))
                 log.capture(schedule)
                 modelContext.insert(log)
+                StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: modelContext)
             }
             try modelContext.save()
             await ReminderService.schedule(schedule, context: modelContext)
@@ -1028,11 +1093,22 @@ struct CommonMedicationsView: View {
     }
 
     private func scheduleRow(_ schedule: LocalSchedule) -> some View {
-        Button { selectedSchedule = schedule } label: {
+        let linkedDrug = schedule.drugID.flatMap { id in localDrugs.first(where: { $0.id == id && $0.deletedAt == nil }) }
+        return Button { selectedSchedule = schedule } label: {
             HStack {
                 Image(systemName: DosageFormIcon.symbol(schedule.icon)).foregroundStyle(.teal).frame(width: 34)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(schedule.drugName).fontWeight(.medium)
+                    HStack(spacing: 6) {
+                        Text(schedule.drugName).fontWeight(.medium)
+                        if linkedDrug?.isLowStock == true {
+                            Text("余药不足")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.orange.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                    }
                     Text("\(schedule.dosage) · \(schedule.reminderTime)").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -1413,34 +1489,70 @@ struct ConcentrationView: View {
 }
 
 struct DrugLibraryView: View {
+    private enum FilterMode: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case withPDF = "有说明书"
+        case withCurve = "有曲线模型"
+        case lowStock = "余药不足"
+        var id: String { rawValue }
+    }
+
     @Environment(\.modelContext) private var modelContext
     @Environment(DrugInteractionCoordinator.self) private var interactionCoordinator
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     @State private var search = ""
+    @State private var filterMode: FilterMode = .all
     @State private var selectedDrug: Drug?
     @State private var showingImport = false
     @State private var showingBatchPDFImport = false
     @State private var showingAdd = false
     @State private var error: String?
+
+    private func hasPDF(_ drug: Drug) -> Bool {
+        guard let path = drug.instructionPDFURL, !path.isEmpty else { return false }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
     private var drugs: [Drug] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let active = localDrugs.filter { $0.deletedAt == nil }
         return active.map(Drug.init(local:)).filter { drug in
-            query.isEmpty || drug.displayName.localizedCaseInsensitiveContains(query) ||
+            let matchesSearch = query.isEmpty ||
+                drug.displayName.localizedCaseInsensitiveContains(query) ||
                 (drug.companyCN?.localizedCaseInsensitiveContains(query) ?? false) ||
-                (drug.drugCode?.localizedCaseInsensitiveContains(query) ?? false)
+                (drug.drugCode?.localizedCaseInsensitiveContains(query) ?? false) ||
+                (drug.approvalNumber?.localizedCaseInsensitiveContains(query) ?? false) ||
+                (drug.specification?.localizedCaseInsensitiveContains(query) ?? false)
+            guard matchesSearch else { return false }
+            switch filterMode {
+            case .all: return true
+            case .withPDF: return hasPDF(drug)
+            case .withCurve: return drug.hasCurveModel
+            case .lowStock: return drug.isLowStock
+            }
         }
     }
 
     var body: some View {
         List {
             Section {
+                Picker("筛选", selection: $filterMode) {
+                    ForEach(FilterMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+            Section {
+                if drugs.isEmpty {
+                    ContentUnavailableView("没有符合条件的药品", systemImage: "pills")
+                }
                 ForEach(drugs) { drug in drugRow(drug) }
             } header: { Text("本机药品：\(drugs.count) 项") }
             if let error { Text(error).foregroundStyle(.red) }
         }
         .nativeGroupedListStyle()
-        .searchable(text: $search, prompt: "名称、厂商或编码")
+        .searchable(text: $search, prompt: "名称、规格、批准文号、厂商或编码")
         .onSubmit(of: .search) { }
         .navigationTitle("药品库")
         .toolbar {
@@ -1481,11 +1593,36 @@ struct DrugLibraryView: View {
                 Image(systemName: DosageFormIcon.symbol(drug.dosageForm))
                     .foregroundStyle(.teal).frame(width: 30)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(drug.displayName).fontWeight(.medium)
+                    HStack(spacing: 6) {
+                        Text(drug.displayName).fontWeight(.medium)
+                        if drug.isLowStock {
+                            Text("余药不足")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.orange.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                    }
                     Text(drugSubtitle(drug)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    if hasPDF(drug) {
+                        Image(systemName: "doc.richtext")
+                            .font(.caption)
+                            .foregroundStyle(.teal)
+                    }
+                    if drug.customCurve != nil {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                    } else if drug.hasCurveModel {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         }.foregroundStyle(.primary)
     }
@@ -1511,39 +1648,67 @@ struct DrugDetailView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("基本信息") {
-                    detail("通用名称", drug.name)
-                    detail("商品名", drug.tradeName)
-                    detail("剂型", drug.dosageForm)
-                    detail("规格", drug.specification)
-                    detail("批准文号", drug.approvalNumber)
-                    detail("生产厂商", drug.companyCN)
-                    detail("持有人", drug.mahCN)
-                    detail("溯源编码", drug.drugCode)
-                }
-                Section("药代动力学与说明书") {
-                    detail("曲线模型", drug.customCurve != nil ? "DeepSeek 定制曲线" : "标准单室模型")
-                    detail("达峰时间", drug.tmaxHours.map { "\($0) 小时" })
-                    detail("半衰期", drug.halflifeHours.map { "\($0) 小时" })
-                    detail("说明书", availablePDFURL == nil ? "未上传" : "已上传")
-                    if availablePDFURL != nil {
-                        Button("查看说明书 PDF", systemImage: "doc.richtext") { showingPDFViewer = true }
-                    }
-                    Button("定制药物曲线（DeepSeek）", systemImage: "waveform.path.ecg") { showingCustomCurve = true }
-                }
-                Section("药品管理") {
-                    Button("编辑药品", systemImage: "pencil") { showingEditor = true }
-                    Button(availablePDFURL == nil ? "导入说明书 PDF" : "替换说明书 PDF", systemImage: "doc.badge.plus") { showingPDFPicker = true }
-                        .disabled(isUploading)
-                    Button("删除药品", systemImage: "trash", role: .destructive) { showingDeleteConfirmation = true }
-                }
-                if let error { Text(error).foregroundStyle(.red) }
+        List {
+            Section("基本信息") {
+                detail("通用名称", drug.name)
+                detail("商品名", drug.tradeName)
+                detail("剂型", drug.dosageForm)
+                detail("规格", drug.specification)
+                detail("批准文号", drug.approvalNumber)
+                detail("生产厂商", drug.companyCN)
+                detail("持有人", drug.mahCN)
+                detail("溯源编码", drug.drugCode)
             }
-            .navigationTitle("药品详情")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            Section("余药库存") {
+                if let stock = drug.remainingStock {
+                    LabeledContent("当前剩余") {
+                        HStack(spacing: 6) {
+                            Text(stock.formatted(.number.precision(.fractionLength(0...2))))
+                                .fontWeight(.semibold)
+                                .foregroundStyle(drug.isLowStock ? .orange : .primary)
+                            if drug.isLowStock {
+                                Text("余药不足")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.orange.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    LabeledContent("低库存预警", value: "\((drug.lowStockThreshold ?? 5).formatted(.number.precision(.fractionLength(0...1))))")
+                    HStack(spacing: 12) {
+                        Button("补货 +10") { adjustStock(by: 10) }.buttonStyle(.bordered)
+                        Button("补货 +30") { adjustStock(by: 30) }.buttonStyle(.bordered)
+                        Button("-1") { adjustStock(by: -1) }.buttonStyle(.bordered)
+                    }
+                    .font(.caption)
+                } else {
+                    Text("未开启库存追踪；可在「编辑药品」中设置剩余数量与预警阈值。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("药代动力学与说明书") {
+                detail("曲线模型", drug.customCurve != nil ? "DeepSeek 定制曲线" : "标准单室模型")
+                detail("达峰时间", drug.tmaxHours.map { "\($0) 小时" })
+                detail("半衰期", drug.halflifeHours.map { "\($0) 小时" })
+                detail("说明书", availablePDFURL == nil ? "未上传" : "已上传")
+                if availablePDFURL != nil {
+                    Button("查看说明书 PDF", systemImage: "doc.richtext") { showingPDFViewer = true }
+                }
+                Button("定制药物曲线（DeepSeek）", systemImage: "waveform.path.ecg") { showingCustomCurve = true }
+            }
+            Section("药品管理") {
+                Button("编辑药品", systemImage: "pencil") { showingEditor = true }
+                Button(availablePDFURL == nil ? "导入说明书 PDF" : "替换说明书 PDF", systemImage: "doc.badge.plus") { showingPDFPicker = true }
+                    .disabled(isUploading)
+                Button("删除药品", systemImage: "trash", role: .destructive) { showingDeleteConfirmation = true }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
         }
+        .nativeGroupedListStyle()
+        .navigationTitle("药品详情")
         .sheet(isPresented: $showingPDFViewer) {
             if let pdfURL = availablePDFURL {
                 InstructionPDFViewer(title: "\(drug.displayName) 说明书", fileURL: pdfURL)
@@ -1555,8 +1720,9 @@ struct DrugDetailView: View {
                 onChange()
             }
         }
-        .navigationDestination(isPresented: $showingEditor) { DrugEditorView(drug: drug) { updated in
-            drug = updated
+        .sheet(isPresented: $showingEditor) {
+            DrugEditorView(drug: drug) { updated in
+                drug = updated
                 do {
                     guard let local = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == updated.id }) else {
                         throw APIError.server("药品已不存在")
@@ -1565,10 +1731,13 @@ struct DrugDetailView: View {
                     local.companyCN = updated.companyCN; local.dosageForm = updated.dosageForm; local.specification = updated.specification
                     local.companyEN = updated.companyEN; local.mahCN = updated.mahCN; local.mahEN = updated.mahEN
                     local.drugCode = updated.drugCode; local.drugCodeRemark = updated.drugCodeRemark
-                    local.halflifeHours = updated.halflifeHours; local.tmaxHours = updated.tmaxHours; local.updatedAt = .now
+                    local.halflifeHours = updated.halflifeHours; local.tmaxHours = updated.tmaxHours
+                    local.remainingStock = updated.remainingStock; local.lowStockThreshold = updated.lowStockThreshold
+                    local.updatedAt = .now
                     try modelContext.save(); onChange()
                 } catch { modelContext.rollback(); self.error = error.localizedDescription }
-        } }
+            }
+        }
         .confirmationDialog("删除此药品？", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
             Button("删除药品", role: .destructive) {
                 let localDrug: LocalDrug
@@ -1637,6 +1806,21 @@ struct DrugDetailView: View {
     @ViewBuilder private func detail(_ title: String, _ value: String?) -> some View {
         if let value, !value.isEmpty { LabeledContent(title, value: value) }
     }
+
+    private func adjustStock(by delta: Double) {
+        do {
+            guard let local = try modelContext.fetch(FetchDescriptor<LocalDrug>()).first(where: { $0.id == drug.id }) else { return }
+            let next = max(0, ((local.remainingStock ?? 0) + delta))
+            local.remainingStock = (next * 100).rounded() / 100
+            local.updatedAt = .now
+            try modelContext.save()
+            drug = Drug(local: local)
+            onChange()
+        } catch {
+            modelContext.rollback()
+            self.error = error.localizedDescription
+        }
+    }
 }
 
 struct DrugEditorView: View {
@@ -1648,20 +1832,32 @@ struct DrugEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
-                TextField("通用名称", text: $drug.name)
-                TextField("商品名", text: optional(\.tradeName))
-                TextField("批准文号", text: optional(\.approvalNumber))
-                TextField("生产厂商", text: optional(\.companyCN))
-                TextField("生产厂商（英文）", text: optional(\.companyEN))
-                TextField("持有人", text: optional(\.mahCN))
-                TextField("持有人（英文）", text: optional(\.mahEN))
-                TextField("剂型", text: optional(\.dosageForm))
-                Label(drug.dosageForm ?? "其他剂型", systemImage: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal)
-                TextField("规格", text: optional(\.specification))
-                TextField("溯源编码", text: optional(\.drugCode))
-                TextField("编码备注", text: optional(\.drugCodeRemark))
-                TextField("半衰期（小时）", value: $drug.halflifeHours, format: .number)
-                TextField("达峰时间（小时）", value: $drug.tmaxHours, format: .number)
+                Section("基本信息") {
+                    TextField("通用名称", text: $drug.name)
+                    TextField("商品名", text: optional(\.tradeName))
+                    TextField("批准文号", text: optional(\.approvalNumber))
+                    TextField("生产厂商", text: optional(\.companyCN))
+                    TextField("生产厂商（英文）", text: optional(\.companyEN))
+                    TextField("持有人", text: optional(\.mahCN))
+                    TextField("持有人（英文）", text: optional(\.mahEN))
+                    TextField("剂型", text: optional(\.dosageForm))
+                    Label(drug.dosageForm ?? "其他剂型", systemImage: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal)
+                    TextField("规格", text: optional(\.specification))
+                    TextField("溯源编码", text: optional(\.drugCode))
+                    TextField("编码备注", text: optional(\.drugCodeRemark))
+                }
+                Section("药代动力学") {
+                    TextField("半衰期（小时）", value: $drug.halflifeHours, format: .number)
+                    TextField("达峰时间（小时）", value: $drug.tmaxHours, format: .number)
+                }
+                Section {
+                    TextField("剩余库存（如 30）", value: $drug.remainingStock, format: .number)
+                    TextField("低库存预警阈值（默认 5）", value: $drug.lowStockThreshold, format: .number)
+                } header: {
+                    Text("余药库存（可选）")
+                } footer: {
+                    Text("填写剩余库存后，每次服药打卡会自动扣减；低于预警阈值时会在日历和常用药页提醒补药。")
+                }
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .navigationTitle("编辑药品")
@@ -1929,18 +2125,26 @@ struct AddDrugView: View {
     @State private var specification = ""
     @State private var halflife = ""
     @State private var tmax = ""
+    @State private var remainingStock = ""
+    @State private var lowStockThreshold = ""
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("通用名称", text: $name)
-                TextField("商品名", text: $tradeName)
-                TextField("剂型（片剂、喷剂等）", text: $dosageForm)
-                Label(dosageForm.isEmpty ? "其他剂型" : dosageForm, systemImage: DosageFormIcon.symbol(dosageForm)).foregroundStyle(.teal)
-                TextField("规格", text: $specification)
-                TextField("半衰期（小时）", text: $halflife)
-                TextField("达峰时间（小时）", text: $tmax)
+                Section("基本信息") {
+                    TextField("通用名称", text: $name)
+                    TextField("商品名", text: $tradeName)
+                    TextField("剂型（片剂、喷剂等）", text: $dosageForm)
+                    Label(dosageForm.isEmpty ? "其他剂型" : dosageForm, systemImage: DosageFormIcon.symbol(dosageForm)).foregroundStyle(.teal)
+                    TextField("规格", text: $specification)
+                }
+                Section("药代与库存（可选）") {
+                    TextField("半衰期（小时）", text: $halflife)
+                    TextField("达峰时间（小时）", text: $tmax)
+                    TextField("剩余库存（如 30）", text: $remainingStock)
+                    TextField("低库存预警阈值（默认 5）", text: $lowStockThreshold)
+                }
                 if let error { Text(error).foregroundStyle(.red) }
             }.navigationTitle("添加药品").toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -1950,7 +2154,16 @@ struct AddDrugView: View {
     }
 
     private func save() async {
-        let drug = LocalDrug(name: name, tradeName: tradeName.isEmpty ? nil : tradeName, dosageForm: dosageForm.isEmpty ? nil : dosageForm, specification: specification.isEmpty ? nil : specification, halflifeHours: Double(halflife), tmaxHours: Double(tmax))
+        let drug = LocalDrug(
+            name: name,
+            tradeName: tradeName.isEmpty ? nil : tradeName,
+            dosageForm: dosageForm.isEmpty ? nil : dosageForm,
+            specification: specification.isEmpty ? nil : specification,
+            halflifeHours: Double(halflife),
+            tmaxHours: Double(tmax),
+            remainingStock: Double(remainingStock),
+            lowStockThreshold: Double(lowStockThreshold)
+        )
         modelContext.insert(drug)
         do { try modelContext.save(); onSave(drug); dismiss() } catch { self.error = error.localizedDescription }
     }
@@ -1963,16 +2176,26 @@ struct DrugImporterView: View {
     @State private var showingPicker = false
     @State private var status = "选择药品 CSV 或 XLSX 文件导入到本机"
     @State private var isImporting = false
+    @State private var templateURL: URL?
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
                 Image(systemName: "tablecells").font(.system(size: 40)).foregroundStyle(.teal)
-                Text(status)
+                Text(status).multilineTextAlignment(.center).padding(.horizontal)
                 if isImporting { ProgressView() }
                 Button("选择 CSV / XLSX 文件") { showingPicker = true }.buttonStyle(.borderedProminent).disabled(isImporting)
+                if let templateURL {
+                    ShareLink(item: templateURL) {
+                        Label("导出药品库 XLSX 模板", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle("导入药品").toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+                .onAppear {
+                    if templateURL == nil { templateURL = XLSXTemplateGenerator.drugTemplateURL() }
+                }
         }
         .fileImporter(isPresented: $showingPicker, allowedContentTypes: [.commaSeparatedText, .plainText, UTType(filenameExtension: "xlsx") ?? .data], allowsMultipleSelection: false) { result in
             Task {
@@ -2000,20 +2223,52 @@ struct DrugImporterView: View {
 struct CaseRecordsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalCaseRecord.date, order: .reverse) private var records: [LocalCaseRecord]
+    @State private var search = ""
     @State private var showingAdd = false
+    @State private var editingRecord: LocalCaseRecord?
     @State private var showingImport = false
+    @State private var templateURL: URL?
     @State private var error: String?
     @State private var importStatus: String?
+
+    private var filteredRecords: [LocalCaseRecord] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return records }
+        return records.filter { r in
+            r.diagnosis.localizedCaseInsensitiveContains(query) ||
+            r.department.localizedCaseInsensitiveContains(query) ||
+            r.hospital.localizedCaseInsensitiveContains(query) ||
+            r.chiefComplaint.localizedCaseInsensitiveContains(query) ||
+            r.prescriptions.localizedCaseInsensitiveContains(query) ||
+            r.physician.localizedCaseInsensitiveContains(query)
+        }
+    }
+
     var body: some View {
         List {
-            if records.isEmpty { ContentUnavailableView("暂无病例", systemImage: "cross.case", description: Text("点右上角的加号，记录一次就诊。")) }
-            ForEach(records) { record in
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(record.date.formatted(date: .abbreviated, time: .omitted) + (record.time.isEmpty ? "" : " · " + record.time)).font(.headline)
-                    Text([record.hospital, record.department, record.physician].filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
-                    if !record.chiefComplaint.isEmpty { Text("主诉：\(record.chiefComplaint)") }
-                    if !record.diagnosis.isEmpty { Text("诊断：\(record.diagnosis)") }
-                    if !record.prescriptions.isEmpty { Text("配药：\(record.prescriptions)") }
+            if filteredRecords.isEmpty {
+                ContentUnavailableView(
+                    records.isEmpty ? "暂无病例" : "没有匹配的病例",
+                    systemImage: "cross.case",
+                    description: Text(records.isEmpty ? "点右上角的加号，记录一次就诊或导入表格。" : "尝试更换搜索关键词。")
+                )
+            }
+            ForEach(filteredRecords) { record in
+                Button {
+                    editingRecord = record
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(record.date.formatted(date: .abbreviated, time: .omitted) + (record.time.isEmpty ? "" : " · " + record.time)).font(.headline)
+                        Text([record.hospital, record.department, record.physician].filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                        if !record.chiefComplaint.isEmpty { Text("主诉：\(record.chiefComplaint)") }
+                        if !record.diagnosis.isEmpty { Text("诊断：\(record.diagnosis)") }
+                        if !record.prescriptions.isEmpty { Text("配药：\(record.prescriptions)") }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .foregroundStyle(.primary)
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    Button("编辑", systemImage: "pencil") { editingRecord = record }.tint(.blue)
                 }
                 .swipeActions { Button("删除", role: .destructive) {
                     modelContext.delete(record)
@@ -2023,15 +2278,31 @@ struct CaseRecordsView: View {
             }
             if let error { Text(error).foregroundStyle(.red) }
             if let importStatus { Text(importStatus).font(.caption).foregroundStyle(.secondary) }
-        }.navigationTitle("就诊病例")
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button { showingImport = true } label: { Label("导入 CSV / XLSX", systemImage: "square.and.arrow.down") }
-                    Button { showingAdd = true } label: { Label("添加病例", systemImage: "plus") }
+        }
+        .nativeGroupedListStyle()
+        .searchable(text: $search, prompt: "诊断、科室、医院、主诉或配药")
+        .navigationTitle("就诊病例")
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Menu {
+                    Button("导入病例 CSV / XLSX", systemImage: "square.and.arrow.down") { showingImport = true }
+                    if let templateURL {
+                        ShareLink(item: templateURL) {
+                            Label("导出病例 XLSX 模板", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                } label: {
+                    Label("导入与模板", systemImage: "square.and.arrow.down")
                 }
+                Button { showingAdd = true } label: { Label("添加病例", systemImage: "plus") }
             }
-            .sheet(isPresented: $showingAdd) { CaseEditorView { } }
-            .fileImporter(isPresented: $showingImport, allowedContentTypes: [.commaSeparatedText, .plainText, UTType(filenameExtension: "xlsx") ?? .data], allowsMultipleSelection: false, onCompletion: importCases)
+        }
+        .onAppear {
+            if templateURL == nil { templateURL = XLSXTemplateGenerator.caseTemplateURL() }
+        }
+        .sheet(isPresented: $showingAdd) { CaseEditorView { } }
+        .sheet(item: $editingRecord) { record in CaseEditorView(existingRecord: record) { } }
+        .fileImporter(isPresented: $showingImport, allowedContentTypes: [.commaSeparatedText, .plainText, UTType(filenameExtension: "xlsx") ?? .data], allowsMultipleSelection: false, onCompletion: importCases)
     }
 
     private func importCases(_ result: Result<[URL], Error>) {
@@ -2055,6 +2326,7 @@ struct CaseRecordsView: View {
 struct CaseEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    var existingRecord: LocalCaseRecord? = nil
     var onSave: () -> Void
     @State private var date = Date.now
     @State private var time = Date.now
@@ -2065,6 +2337,27 @@ struct CaseEditorView: View {
     @State private var hospital = ""
     @State private var physician = ""
     @State private var error: String?
+
+    private var isEditing: Bool { existingRecord != nil }
+
+    init(existingRecord: LocalCaseRecord? = nil, onSave: @escaping () -> Void) {
+        self.existingRecord = existingRecord
+        self.onSave = onSave
+        if let record = existingRecord {
+            _date = State(initialValue: record.date)
+            let parts = record.time.split(separator: ":").compactMap { Int($0) }
+            if parts.count == 2,
+               let parsed = Calendar.current.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: record.date) {
+                _time = State(initialValue: parsed)
+            }
+            _department = State(initialValue: record.department)
+            _chiefComplaint = State(initialValue: record.chiefComplaint)
+            _diagnosis = State(initialValue: record.diagnosis)
+            _prescriptions = State(initialValue: record.prescriptions)
+            _hospital = State(initialValue: record.hospital)
+            _physician = State(initialValue: record.physician)
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -2079,7 +2372,7 @@ struct CaseEditorView: View {
                 TextField("医师", text: $physician)
                 if let error { Text(error).foregroundStyle(.red) }
             }
-            .navigationTitle("手动添加病例")
+            .navigationTitle(isEditing ? "编辑病例" : "手动添加病例")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
@@ -2091,11 +2384,22 @@ struct CaseEditorView: View {
         let calendar = Calendar.current
         let components = calendar.dateComponents([.hour, .minute], from: time)
         let timeString = String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
-        modelContext.insert(LocalCaseRecord(date: date, time: timeString, department: department,
-            chiefComplaint: chiefComplaint, diagnosis: diagnosis, prescriptions: prescriptions,
-            hospital: hospital, physician: physician))
+        if let record = existingRecord {
+            record.date = date
+            record.time = timeString
+            record.department = department
+            record.chiefComplaint = chiefComplaint
+            record.diagnosis = diagnosis
+            record.prescriptions = prescriptions
+            record.hospital = hospital
+            record.physician = physician
+        } else {
+            modelContext.insert(LocalCaseRecord(date: date, time: timeString, department: department,
+                chiefComplaint: chiefComplaint, diagnosis: diagnosis, prescriptions: prescriptions,
+                hospital: hospital, physician: physician))
+        }
         do { try modelContext.save(); onSave(); dismiss() }
-        catch { self.error = error.localizedDescription }
+        catch { modelContext.rollback(); self.error = error.localizedDescription }
     }
 }
 
@@ -2109,6 +2413,11 @@ struct ProfileView: View {
                     DrugLibraryView()
                 } label: {
                     Label("药品库与说明书", systemImage: "books.vertical")
+                }
+                NavigationLink {
+                    AdherenceHistoryView()
+                } label: {
+                    Label("打卡历史与依从性", systemImage: "checkmark.seal")
                 }
                 NavigationLink {
                     LocalDataStatsView()
@@ -2213,7 +2522,7 @@ struct SyncSettingsView: View {
                         do { try modelContext.save() }
                         catch { self.error = error.localizedDescription }
                     }))
-                Text("启用并配置 DeepSeek API Key 后，添加新药品或用药计划时将自动分析与当前常用药的潜在相互作用。不用于曲线分析。")
+                Text("启用并配置 DeepSeek API Key 后，添加新药品或用药计划时将自动分析与当前常用药的潜在相互作用。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("WebDAV 跨设备同步") {
@@ -2268,12 +2577,12 @@ struct SyncSettingsView: View {
                     Text(displayedStatus).font(.caption).foregroundStyle(syncCoordinator.lastError != nil ? .red : .secondary)
                 }
             }
-            Section("DeepSeek 药物相互作用分析") {
+            Section("DeepSeek AI 配置") {
                 SecureField("DeepSeek API Key", text: $deepSeekKey)
                     #if os(iOS) || os(visionOS)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     #endif
-                Text("模型：DeepSeek Flash（deepseek-flash）。API Key 保存在系统钥匙串；仅用于自动分析药物相互作用，不分析浓度曲线，病例不会发送到 DeepSeek。AI 输出仅供参考，不能替代医生或药师判断。")
+                Text("模型：DeepSeek Flash（deepseek-flash）。API Key 保存在系统钥匙串；用于自动分析药物相互作用及按需将说明书药代动力学生成定制曲线，病例不会发送到 DeepSeek。AI 输出仅供参考，不能替代医生或药师判断。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 DeepSeek API Key") { saveDeepSeekKey() }
                 Button { Task { await testDeepSeek() } } label: {
@@ -2524,11 +2833,122 @@ struct AboutView: View {
             }
             Section("版本") {
                 LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0")
-                LabeledContent("构建版本", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15")
+                LabeledContent("构建版本", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-")
             }
         }
         .nativeGroupedListStyle()
         .navigationTitle("关于")
+    }
+}
+
+struct AdherenceHistoryView: View {
+    @Query(sort: \LocalSchedule.reminderTime) private var schedules: [LocalSchedule]
+    @Query private var logs: [LocalIntakeLog]
+
+    private var scheduleByID: [Int: LocalSchedule] {
+        Dictionary(schedules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var takenLogs: [LocalIntakeLog] {
+        logs.filter(\.isTaken).sorted { $0.date > $1.date }
+    }
+
+    private func adherence(lastDays days: Int) -> (taken: Int, expected: Int) {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        let activeSchedules = schedules.filter { $0.deletedAt == nil && !$0.isArchived }
+        var expectedTotal = 0
+        var takenTotal = 0
+        for offset in 0..<days {
+            guard let day = calendar.date(byAdding: .day, value: -offset, to: today) else { continue }
+            let dayString = ISO8601DateFormatter.concenterDate.string(from: day)
+            let weekday = (calendar.component(.weekday, from: day) + 5) % 7 + 1
+            let daySchedules = activeSchedules.filter { s in
+                (s.weekdaySet.isEmpty || s.weekdaySet.contains(weekday)) &&
+                (s.startDate == nil || s.startDate! <= dayString) &&
+                (s.endDate == nil || s.endDate! >= dayString)
+            }
+            expectedTotal += daySchedules.count
+            for s in daySchedules {
+                let didTake = takenLogs.contains { $0.scheduleID == s.id && calendar.isDate($0.date, inSameDayAs: day) }
+                if didTake { takenTotal += 1 }
+            }
+        }
+        return (takenTotal, expectedTotal)
+    }
+
+    private var streakDays: Int {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        let activeSchedules = schedules.filter { $0.deletedAt == nil && !$0.isArchived }
+        var streak = 0
+        for offset in 0..<365 {
+            guard let day = calendar.date(byAdding: .day, value: -offset, to: today) else { break }
+            let dayString = ISO8601DateFormatter.concenterDate.string(from: day)
+            let weekday = (calendar.component(.weekday, from: day) + 5) % 7 + 1
+            let daySchedules = activeSchedules.filter { s in
+                (s.weekdaySet.isEmpty || s.weekdaySet.contains(weekday)) &&
+                (s.startDate == nil || s.startDate! <= dayString) &&
+                (s.endDate == nil || s.endDate! >= dayString)
+            }
+            if daySchedules.isEmpty { continue }
+            let allTaken = daySchedules.allSatisfy { s in
+                takenLogs.contains { $0.scheduleID == s.id && calendar.isDate($0.date, inSameDayAs: day) }
+            }
+            if allTaken {
+                streak += 1
+            } else if offset == 0 {
+                // Today might not be finished yet; check starting from yesterday.
+                continue
+            } else {
+                break
+            }
+        }
+        return streak
+    }
+
+    private func rateText(_ stats: (taken: Int, expected: Int)) -> String {
+        guard stats.expected > 0 else { return "暂无计划" }
+        let pct = (Double(stats.taken) / Double(stats.expected) * 100).rounded()
+        return "\(Int(pct))%（\(stats.taken)/\(stats.expected)）"
+    }
+
+    var body: some View {
+        let week = adherence(lastDays: 7)
+        let month = adherence(lastDays: 30)
+        List {
+            Section("服药依从性") {
+                LabeledContent("近 7 天依从率", value: rateText(week))
+                LabeledContent("近 30 天依从率", value: rateText(month))
+                LabeledContent("连续全勤天数", value: "\(streakDays) 天")
+                LabeledContent("累计已服打卡", value: "\(takenLogs.count) 次")
+            }
+            Section("最近打卡记录") {
+                if takenLogs.isEmpty {
+                    ContentUnavailableView("暂无打卡记录", systemImage: "checkmark.circle", description: Text("在日历页或通知栏完成服药打卡后会显示在这里"))
+                }
+                ForEach(takenLogs.prefix(100)) { log in
+                    let schedule = scheduleByID[log.scheduleID]
+                    HStack {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(schedule?.drugName ?? "用药计划 #\(log.scheduleID)")
+                                .fontWeight(.medium)
+                            Text(log.dosage ?? schedule?.dosage ?? "")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(log.date.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .nativeGroupedListStyle()
+        .navigationTitle("打卡历史与依从性")
     }
 }
 

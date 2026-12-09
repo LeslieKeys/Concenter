@@ -25,6 +25,7 @@ import SwiftData
                     .modelContainer(container)
                     .environment(syncCoordinator)
                     .task(id: ObjectIdentifier(container)) {
+                        ReminderNotificationDelegate.shared.attach(container: container)
                         syncCoordinator.attach(container: container)
                         await syncCoordinator.syncIfNeeded(context: container.mainContext)
                     }

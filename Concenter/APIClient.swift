@@ -777,3 +777,206 @@ extension ISO8601DateFormatter {
         return formatter
     }
 }
+
+enum XLSXTemplateGenerator {
+    static func drugTemplateURL() -> URL? {
+        let headers = [
+            "通用名称", "商品名", "剂型", "规格", "半衰期(小时)", "达峰时间(小时)",
+            "批准文号", "生产厂商", "生产厂商英文", "上市许可持有人", "上市许可持有人英文",
+            "药品编码", "编码备注"
+        ]
+        let rows = [
+            ["盐酸哌甲酯缓释片", "专注达", "片剂", "18mg", "3.5", "6.8", "国药准字HJ20170264", "Janssen Pharmaceuticals,Inc.", "", "", "Janssen Pharmaceuticals,Inc.", "86982000000001", "示例行，可删除"],
+            ["咪唑斯汀缓释片", "皿治林", "片剂", "10mg", "13", "1.5", "国药准字HJ20171170", "赛诺菲（杭州）制药有限公司", "Sanofi Winthrop Industrie", "", "Therabel Healthcare Limited", "", "示例行，可删除"]
+        ]
+        return writeTemplate(filename: "药品库导入模板.xlsx", sheetName: "药品库导入模板", headers: headers, rows: rows)
+    }
+
+    static func caseTemplateURL() -> URL? {
+        let headers = ["日期", "时间", "科室", "主诉", "诊断", "配药名录", "医院名称", "医师"]
+        let rows = [
+            ["2026-12-01", "09:30", "呼吸内科", "咳嗽、鼻塞 3 天", "过敏性鼻炎", "布地奈德鼻喷雾剂 1支；咪唑斯汀缓释片 1盒", "示例第一人民医院", "张医生"],
+            ["2026-12-08", "14:15", "精神心理科", "注意力难以集中复诊", "ADHD 复诊", "盐酸哌甲酯缓释片 18mg 1盒", "示例精神卫生中心", "李医生"]
+        ]
+        return writeTemplate(filename: "病例导入模板.xlsx", sheetName: "病例导入模板", headers: headers, rows: rows)
+    }
+
+    private static func writeTemplate(filename: String, sheetName: String, headers: [String], rows: [[String]]) -> URL? {
+        let allRows = [headers] + rows
+        var shared: [String] = []
+        var sharedIndex: [String: Int] = [:]
+        func idx(_ text: String) -> Int {
+            if let existing = sharedIndex[text] { return existing }
+            let next = shared.count
+            sharedIndex[text] = next
+            shared.append(text)
+            return next
+        }
+        func xmlEscape(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+        }
+        func colLetter(_ c: Int) -> String {
+            var n = c + 1
+            var result = ""
+            while n > 0 {
+                let rem = (n - 1) % 26
+                result = String(UnicodeScalar(65 + rem)!) + result
+                n = (n - 1) / 26
+            }
+            return result
+        }
+
+        var sheetRows = ""
+        for (rIdx, row) in allRows.enumerated() {
+            let rowNum = rIdx + 1
+            var cells = ""
+            for (cIdx, val) in row.enumerated() where !val.isEmpty {
+                let ref = "\(colLetter(cIdx))\(rowNum)"
+                let si = idx(val)
+                cells += "<c r=\"\(ref)\" t=\"s\"><v>\(si)</v></c>"
+            }
+            sheetRows += "<row r=\"\(rowNum)\">\(cells)</row>"
+        }
+
+        let contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+          <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+          <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+        </Types>
+        """
+        let rels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+        </Relationships>
+        """
+        let workbook = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets><sheet name="\(xmlEscape(sheetName))" sheetId="1" r:id="rId1"/></sheets>
+        </workbook>
+        """
+        let wbRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+        </Relationships>
+        """
+        let sstItems = shared.map { "<si><t xml:space=\"preserve\">\(xmlEscape($0))</t></si>" }.joined()
+        let sharedStrings = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="\(shared.count)" uniqueCount="\(shared.count)">\(sstItems)</sst>
+        """
+        let sheet = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>\(sheetRows)</sheetData></worksheet>
+        """
+
+        let entries: [(String, Data)] = [
+            ("[Content_Types].xml", Data(contentTypes.utf8)),
+            ("_rels/.rels", Data(rels.utf8)),
+            ("xl/workbook.xml", Data(workbook.utf8)),
+            ("xl/_rels/workbook.xml.rels", Data(wbRels.utf8)),
+            ("xl/sharedStrings.xml", Data(sharedStrings.utf8)),
+            ("xl/worksheets/sheet1.xml", Data(sheet.utf8))
+        ]
+        let zipData = buildStoredZIP(entries: entries)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ConcenterTemplates", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(filename)
+        do {
+            try zipData.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    private static func buildStoredZIP(entries: [(String, Data)]) -> Data {
+        func appendLE16(_ data: inout Data, _ v: UInt16) {
+            data.append(UInt8(v & 0xFF)); data.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendLE32(_ data: inout Data, _ v: UInt32) {
+            data.append(UInt8(v & 0xFF)); data.append(UInt8((v >> 8) & 0xFF))
+            data.append(UInt8((v >> 16) & 0xFF)); data.append(UInt8((v >> 24) & 0xFF))
+        }
+        func crc32(_ input: Data) -> UInt32 {
+            var crc: UInt32 = 0xFFFF_FFFF
+            for byte in input {
+                crc ^= UInt32(byte)
+                for _ in 0..<8 {
+                    crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : (crc >> 1)
+                }
+            }
+            return ~crc
+        }
+
+        var archive = Data()
+        var centralDirectory = Data()
+
+        for (name, content) in entries {
+            let nameData = Data(name.utf8)
+            let crc = crc32(content)
+            let offset = UInt32(archive.count)
+            let size = UInt32(content.count)
+
+            // Local file header
+            appendLE32(&archive, 0x0403_4B50)
+            appendLE16(&archive, 20)
+            appendLE16(&archive, 0x0800) // UTF-8 flag
+            appendLE16(&archive, 0) // store
+            appendLE16(&archive, 0)
+            appendLE16(&archive, 0)
+            appendLE32(&archive, crc)
+            appendLE32(&archive, size)
+            appendLE32(&archive, size)
+            appendLE16(&archive, UInt16(nameData.count))
+            appendLE16(&archive, 0)
+            archive.append(nameData)
+            archive.append(content)
+
+            // Central directory header
+            appendLE32(&centralDirectory, 0x0201_4B50)
+            appendLE16(&centralDirectory, 20)
+            appendLE16(&centralDirectory, 20)
+            appendLE16(&centralDirectory, 0x0800)
+            appendLE16(&centralDirectory, 0)
+            appendLE16(&centralDirectory, 0)
+            appendLE16(&centralDirectory, 0)
+            appendLE32(&centralDirectory, crc)
+            appendLE32(&centralDirectory, size)
+            appendLE32(&centralDirectory, size)
+            appendLE16(&centralDirectory, UInt16(nameData.count))
+            appendLE16(&centralDirectory, 0)
+            appendLE16(&centralDirectory, 0)
+            appendLE16(&centralDirectory, 0)
+            appendLE16(&centralDirectory, 0)
+            appendLE32(&centralDirectory, 0)
+            appendLE32(&centralDirectory, offset)
+            centralDirectory.append(nameData)
+        }
+
+        let cdOffset = UInt32(archive.count)
+        let cdSize = UInt32(centralDirectory.count)
+        archive.append(centralDirectory)
+
+        // End of central directory
+        appendLE32(&archive, 0x0605_4B50)
+        appendLE16(&archive, 0)
+        appendLE16(&archive, 0)
+        appendLE16(&archive, UInt16(entries.count))
+        appendLE16(&archive, UInt16(entries.count))
+        appendLE32(&archive, cdSize)
+        appendLE32(&archive, cdOffset)
+        appendLE16(&archive, 0)
+        return archive
+    }
+}

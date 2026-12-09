@@ -3,11 +3,52 @@ import UserNotifications
 import SwiftData
 
 enum ReminderService {
+    static let categoryIdentifier = "MEDICATION_REMINDER"
+    static let actionMarkTaken = "MARK_TAKEN"
+    static let actionSnooze15 = "SNOOZE_15"
+
     @MainActor private static var refreshGeneration = 0
     static func calendarWeekday(_ weekday: Int) -> Int { weekday % 7 + 1 }
 
+    static func registerCategories() {
+        let markTaken = UNNotificationAction(
+            identifier: actionMarkTaken,
+            title: "标记已服",
+            options: []
+        )
+        let snooze = UNNotificationAction(
+            identifier: actionSnooze15,
+            title: "15 分钟后提醒",
+            options: []
+        )
+        let category = UNNotificationCategory(
+            identifier: categoryIdentifier,
+            actions: [markTaken, snooze],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category])
+    }
+
     static func requestPermission() async -> Bool {
-        (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        registerCategories()
+        return (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+    }
+
+    static func scheduleSnooze(scheduleID: Int, drugName: String, dosage: String, minutes: Int = 15) async {
+        let content = UNMutableNotificationContent()
+        content.title = "用药提醒（稍后提醒）"
+        content.body = "\(drugName) · \(dosage)"
+        content.sound = .default
+        content.categoryIdentifier = categoryIdentifier
+        content.userInfo = ["scheduleID": scheduleID, "drugName": drugName, "dosage": dosage]
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(max(60, minutes * 60)), repeats: false)
+        let request = UNNotificationRequest(
+            identifier: "snooze-\(scheduleID)-\(Int(Date.now.timeIntervalSince1970))",
+            content: content,
+            trigger: trigger
+        )
+        try? await UNUserNotificationCenter.current().add(request)
     }
 
     @MainActor static func schedule(_ schedule: LocalSchedule, context: ModelContext) async {
@@ -16,6 +57,7 @@ enum ReminderService {
     }
 
     @MainActor static func refresh(context: ModelContext) async throws {
+        registerCategories()
         refreshGeneration += 1
         let generation = refreshGeneration
         let center = UNUserNotificationCenter.current()
@@ -32,6 +74,12 @@ enum ReminderService {
             content.title = "用药提醒"
             content.body = "\(schedule.drugName) · \(schedule.dosage)"
             content.sound = .default
+            content.categoryIdentifier = categoryIdentifier
+            content.userInfo = [
+                "scheduleID": schedule.id,
+                "drugName": schedule.drugName,
+                "dosage": schedule.dosage
+            ]
             let start = schedule.startDate.flatMap { LocalSchedule.localDate($0) }
             if schedule.endDate == nil && (start == nil || start! <= now) {
                 let weekdays = schedule.weekdaySet.isEmpty ? Set(1...7) : schedule.weekdaySet
@@ -89,5 +137,52 @@ enum ReminderService {
         let parts = value.split(separator: ":").compactMap { Int($0) }
         guard parts.count == 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) else { return nil }
         return (parts[0], parts[1])
+    }
+}
+
+final class ReminderNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = ReminderNotificationDelegate()
+    @MainActor private var container: ModelContainer?
+
+    @MainActor func attach(container: ModelContainer?) {
+        self.container = container
+        ReminderService.registerCategories()
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound, .badge]
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let userInfo = response.notification.request.content.userInfo
+        guard let scheduleID = userInfo["scheduleID"] as? Int else { return }
+        let drugName = (userInfo["drugName"] as? String) ?? "药品"
+        let dosage = (userInfo["dosage"] as? String) ?? ""
+
+        if response.actionIdentifier == ReminderService.actionSnooze15 {
+            await ReminderService.scheduleSnooze(scheduleID: scheduleID, drugName: drugName, dosage: dosage, minutes: 15)
+            return
+        }
+
+        if response.actionIdentifier == ReminderService.actionMarkTaken {
+            await MainActor.run {
+                guard let container = self.container else { return }
+                let context = container.mainContext
+                guard let schedules = try? context.fetch(FetchDescriptor<LocalSchedule>()),
+                      let schedule = schedules.first(where: { $0.id == scheduleID && $0.deletedAt == nil }) else { return }
+                let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: .now))
+                log.capture(schedule)
+                context.insert(log)
+                StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: context)
+                try? context.save()
+            }
+        }
     }
 }
