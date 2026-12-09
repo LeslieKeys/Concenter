@@ -6,6 +6,21 @@
 	<array>
 		<string>com.leslie.concenter.webdav.autosync</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.leslie.concenter</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>concenter</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>

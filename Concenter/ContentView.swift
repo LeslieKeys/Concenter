@@ -49,10 +49,14 @@ struct ContentView: View {
             if phase == .active {
                 Task {
                     await refreshReminders()
+                    await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
                     await syncCoordinator.syncIfNeeded(context: modelContext)
                     syncCoordinator.configureSchedule(context: modelContext)
                 }
             }
+        }
+        .onOpenURL { url in
+            Task { await handleIncomingURL(url) }
         }
         .alert("通知更新失败", isPresented: Binding(get: { reminderError != nil }, set: { if !$0 { reminderError = nil } })) {
             Button("好", role: .cancel) { reminderError = nil }
@@ -68,6 +72,38 @@ struct ContentView: View {
     private func refreshReminders() async {
         do { try await ReminderService.refresh(context: modelContext) }
         catch { reminderError = error.localizedDescription }
+    }
+
+    private func handleIncomingURL(_ url: URL) async {
+        guard url.scheme?.lowercased() == "concenter",
+              url.host?.lowercased() == "checkin",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let idValue = components.queryItems?.first(where: { $0.name == "scheduleID" })?.value,
+              let scheduleID = Int(idValue) else { return }
+        selection = .calendar
+        do {
+            let schedules = try modelContext.fetch(FetchDescriptor<LocalSchedule>())
+            guard let schedule = schedules.first(where: { $0.id == scheduleID && $0.deletedAt == nil }) else { return }
+            let logs = try modelContext.fetch(FetchDescriptor<LocalIntakeLog>())
+            let calendar = Calendar.current
+            let alreadyTakenToday = logs.contains {
+                $0.isTaken && $0.scheduleID == scheduleID && calendar.isDateInToday($0.date)
+            }
+            if !alreadyTakenToday {
+                let now = Date.now
+                let log = LocalIntakeLog(scheduleID: schedule.id, actualTime: ISO8601DateFormatter().string(from: now))
+                log.capture(schedule)
+                modelContext.insert(log)
+                StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: modelContext)
+                try modelContext.save()
+                await MedicationLiveActivityManager.handleTaken(scheduleID: schedule.id, at: now, context: modelContext)
+            } else {
+                await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
+            }
+        } catch {
+            modelContext.rollback()
+            reminderError = error.localizedDescription
+        }
     }
 
     private var mainInterface: some View {
@@ -344,6 +380,14 @@ struct CalendarView: View {
                         Button("编辑提醒", systemImage: "pencil") {
                             editingSchedule = item
                         }
+                        #if os(iOS)
+                        if isToday && active == nil {
+                            Button("在灵动岛显示", systemImage: "platter.filled.top.iphone") {
+                                let targetDate = selectedDate
+                                Task { await MedicationLiveActivityManager.pinToDynamicIsland(schedule: item, on: targetDate, context: modelContext) }
+                            }
+                        }
+                        #endif
                         if let active {
                             Button("取消打卡", systemImage: "arrow.uturn.backward.circle", role: .destructive) {
                                 beginCancel(schedule: item, active: active)
@@ -464,6 +508,7 @@ struct CalendarView: View {
         await loadLogs()
         do {
             try await ReminderService.refresh(context: modelContext)
+            await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
             error = nil
         } catch { self.error = error.localizedDescription }
         isLoading = false
@@ -540,6 +585,9 @@ struct CalendarView: View {
             try modelContext.save()
             error = nil
             await loadLogs()
+            if calendar.isDateInToday(targetDate) {
+                await MedicationLiveActivityManager.handleTaken(scheduleID: schedule.id, at: actualDate, context: modelContext)
+            }
         } catch {
             modelContext.rollback()
             self.error = error.localizedDescription
@@ -563,6 +611,7 @@ struct CalendarView: View {
             try modelContext.save()
             error = nil
             await loadLogs()
+            await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
         } catch {
             modelContext.rollback()
             self.error = error.localizedDescription
@@ -2468,6 +2517,7 @@ struct SyncSettingsView: View {
     @Environment(WebDAVSyncCoordinator.self) private var syncCoordinator
     @Query private var preferences: [LocalPreferences]
     @State private var settings = AppSettings(notificationsEnabled: true)
+    @State private var liveActivityEnabled = MedicationLiveActivityManager.isEnabled
     @State private var error: String?
     @State private var webDAVURL = ""
     @State private var webDAVUsername = ""
@@ -2509,6 +2559,23 @@ struct SyncSettingsView: View {
                         } catch { self.error = error.localizedDescription }
                     }
                 }
+                #if os(iOS)
+                Toggle("灵动岛 / 锁屏实时活动", isOn: $liveActivityEnabled)
+                    .onChange(of: liveActivityEnabled) { _, enabled in
+                        MedicationLiveActivityManager.isEnabled = enabled
+                        Task {
+                            if enabled {
+                                await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
+                            } else {
+                                await MedicationLiveActivityManager.endAll()
+                            }
+                        }
+                    }
+                Text(MedicationLiveActivityManager.isSupportedOnDevice
+                     ? "开启后会在灵动岛和锁屏实时展示当日下一次待服药品与倒计时，点击即可一键打卡。"
+                     : "请在 iOS「设置 → Concenter → 实时活动」中允许实时活动，即可在灵动岛显示服药提醒。")
+                    .font(.caption).foregroundStyle(.secondary)
+                #endif
             }
             Section("药物安全") {
                 Toggle("自动分析药物相互作用", isOn: Binding(

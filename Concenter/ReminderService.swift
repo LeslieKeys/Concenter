@@ -182,6 +182,7 @@ final class ReminderNotificationDelegate: NSObject, UNUserNotificationCenterDele
                 context.insert(log)
                 StockTracker.adjustStock(forDrugID: schedule.drugID, dosage: schedule.dosage, deltaSign: -1, context: context)
                 try? context.save()
+                Task { await MedicationLiveActivityManager.handleTaken(scheduleID: schedule.id, at: .now, context: context) }
             }
         }
     }
