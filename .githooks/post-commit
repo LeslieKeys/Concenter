@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Git post-commit hook: push main and automatically publish a bilingual Release on origin.
+set -euo pipefail
+
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [[ "$BRANCH" != "main" ]]; then
+  exit 0
+fi
+
+# Allow opting out for WIP commits via SKIP_AUTO_RELEASE=1
+if [[ "${SKIP_AUTO_RELEASE:-0}" == "1" ]]; then
+  exit 0
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+if [[ -x "$ROOT_DIR/scripts/create_release.sh" ]]; then
+  GIT_TERMINAL_PROMPT=0 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 push --ipv4 origin main >/dev/null 2>&1 || true
+  "$ROOT_DIR/scripts/create_release.sh" || echo "[post-commit] Auto-release skipped or remote unavailable." >&2
+fi

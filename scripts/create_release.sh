@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Automatically creates a bilingual (CN + EN) Gitea Release for the current HEAD commit.
+# Uses macOS Keychain / git credential helper for authentication against origin.
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+REMOTE_URL="$(git remote get-url origin)"
+SCHEME="$(echo "$REMOTE_URL" | sed -E 's#^([a-zA-Z]+)://.*#\1#')"
+HOST_PORT="$(echo "$REMOTE_URL" | sed -E 's#^[a-zA-Z]+://([^/]+)/.*#\1#')"
+REPO_PATH="$(echo "$REMOTE_URL" | sed -E 's#^[a-zA-Z]+://[^/]+/(.+?)(?:\.git)?$#\1#' | sed 's/\.git$//')"
+
+# Resolve credentials via git credential fill (no hardcoded tokens)
+CRED_OUT="$(printf "protocol=%s\nhost=%s\n\n" "$SCHEME" "$HOST_PORT" | git credential fill 2>/dev/null || true)"
+GIT_USER="$(echo "$CRED_OUT" | awk -F= '$1=="username"{print substr($0, index($0,"=")+1); exit}')"
+GIT_PASS="$(echo "$CRED_OUT" | awk -F= '$1=="password"{print substr($0, index($0,"=")+1); exit}')"
+
+if [[ -z "${GIT_USER}" || -z "${GIT_PASS}" ]]; then
+  echo "Skipping auto-release: no git credentials found for ${SCHEME}://${HOST_PORT}" >&2
+  exit 0
+fi
+
+CUSTOM_CN="${1:-}"
+CUSTOM_EN="${2:-}"
+
+PAYLOAD_FILE="$(mktemp)"
+trap 'rm -f "$PAYLOAD_FILE"' EXIT
+
+python3 - "$ROOT_DIR" "$CUSTOM_CN" "$CUSTOM_EN" "$PAYLOAD_FILE" <<'PY'
+import json, re, subprocess, sys
+
+root, custom_cn, custom_en, out_file = sys.argv[1:5]
+
+def sh(cmd):
+    return subprocess.check_output(cmd, cwd=root, text=True).strip()
+
+proj_text = open(f"{root}/Concenter.xcodeproj/project.xcproj", encoding="utf-8").read()
+ver_m = re.search(r'"MARKETING_VERSION"\s*:\s*"([^"]+)"', proj_text)
+bld_m = re.search(r'"CURRENT_PROJECT_VERSION"\s*:\s*"([^"]+)"', proj_text)
+version = ver_m.group(1) if ver_m else "1.2.0"
+build = bld_m.group(1) if bld_m else "0"
+
+sha = sh(["git", "rev-parse", "HEAD"])
+short_sha = sha[:7]
+subject = sh(["git", "log", "-1", "--pretty=%s"])
+body_raw = sh(["git", "log", "-1", "--pretty=%b"])
+changed = sh(["git", "show", "--stat", "--oneline", "-1"])
+
+tag = f"v{version}-build.{build}-{short_sha}"
+
+cn_section = custom_cn.strip() if custom_cn.strip() else f"- 本次提交：{subject}"
+en_section = custom_en.strip() if custom_en.strip() else f"- Commit: {subject}"
+
+notes = f"""## 🇨🇳 更新内容（简体中文）
+
+- **版本**：`{version}`（Build `{build}`）
+- **提交**：`{short_sha}`
+
+{cn_section}
+{f"\n{body_raw}\n" if body_raw else ""}
+---
+
+## 🇺🇸 What's Changed (English)
+
+- **Version**: `{version}` (Build `{build}`)
+- **Commit**: `{short_sha}`
+
+{en_section}
+{f"\n{body_raw}\n" if body_raw else ""}
+<details>
+<summary>Changed Files / 变更文件</summary>
+
+```text
+{changed}
+```
+</details>
+"""
+
+payload = {
+    "tag_name": tag,
+    "target_commitish": sha,
+    "name": f"Concenter v{version} (Build {build})",
+    "body": notes,
+    "draft": False,
+    "prerelease": False,
+}
+with open(out_file, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False)
+PY
+
+API_URL="${SCHEME}://${HOST_PORT}/api/v1/repos/${REPO_PATH}/releases"
+HTTP_RESP="$(curl -4 -sS --max-time 25 -w "\n%{http_code}" \
+  -u "${GIT_USER}:${GIT_PASS}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json" \
+  -X POST \
+  --data-binary "@${PAYLOAD_FILE}" \
+  "$API_URL")"
+
+HTTP_CODE="$(echo "$HTTP_RESP" | tail -n 1)"
+HTTP_BODY="$(echo "$HTTP_RESP" | sed '$d')"
+
+if [[ "$HTTP_CODE" -ge 200 && "$HTTP_CODE" -lt 300 ]]; then
+  echo "Release created successfully (HTTP $HTTP_CODE)."
+  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print("Release URL:", d.get("html_url",""))' <<< "$HTTP_BODY" 2>/dev/null || true
+else
+  echo "Release API returned HTTP $HTTP_CODE: $HTTP_BODY" >&2
+  exit 1
+fi

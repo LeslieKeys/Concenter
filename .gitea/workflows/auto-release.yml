@@ -1,0 +1,112 @@
+name: Auto Bilingual Release
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create Bilingual Release (CN / EN)
+        env:
+          API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, urllib.request, urllib.error
+
+          def sh(cmd):
+              return subprocess.check_output(cmd, text=True).strip()
+
+          proj_text = open("Concenter.xcodeproj/project.xcproj", encoding="utf-8").read()
+          ver_m = re.search(r'"MARKETING_VERSION"\s*:\s*"([^"]+)"', proj_text)
+          bld_m = re.search(r'"CURRENT_PROJECT_VERSION"\s*:\s*"([^"]+)"', proj_text)
+          version = ver_m.group(1) if ver_m else "1.2.0"
+          build = bld_m.group(1) if bld_m else "0"
+          short_sha = os.environ["SHA"][:7]
+
+          tag = f"v{version}-build.{build}"
+          existing_tags = set(sh(["git", "tag"]).splitlines())
+          if tag in existing_tags:
+              tag = f"v{version}-build.{build}-{short_sha}"
+
+          subject = sh(["git", "log", "-1", "--pretty=%s"])
+          body_raw = sh(["git", "log", "-1", "--pretty=%b"])
+          changed = sh(["git", "show", "--stat", "--oneline", "-1"])
+
+          prev_tag = ""
+          try:
+              prev_tag = sh(["git", "describe", "--tags", "--abbrev=0", "HEAD~1"])
+          except Exception:
+              prev_tag = ""
+
+          if prev_tag:
+              commits_cn = sh(["git", "log", f"{prev_tag}..HEAD", "--pretty=- %s (`%h`)"])
+          else:
+              commits_cn = f"- {subject} (`{short_sha}`)"
+
+          release_title = f"Concenter v{version} (Build {build}) · {short_sha}"
+          release_notes = f"""## 🇨🇳 更新内容（简体中文）
+
+          - **版本**：`{version}`（Build `{build}`）
+          - **提交摘要**：{subject}
+          {f"\n{body_raw}\n" if body_raw else ""}
+          ### 变更记录
+          {commits_cn}
+
+          ---
+
+          ## 🇺🇸 What's Changed (English)
+
+          - **Version**: `{version}` (Build `{build}`)
+          - **Commit Summary**: {subject}
+          {f"\n{body_raw}\n" if body_raw else ""}
+          ### Commits Included
+          {commits_cn}
+
+          <details>
+          <summary>Changed Files / 变更文件</summary>
+
+          ```text
+          {changed}
+          ```
+          </details>
+          """
+
+          url = f"{os.environ['SERVER_URL'].rstrip('/')}/api/v1/repos/{os.environ['REPO']}/releases"
+          payload = json.dumps({
+              "tag_name": tag,
+              "target_commitish": os.environ["SHA"],
+              "name": release_title,
+              "body": release_notes,
+              "draft": False,
+              "prerelease": False,
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              url,
+              data=payload,
+              headers={
+                  "Authorization": f"token {os.environ['API_TOKEN']}",
+                  "Content-Type": "application/json",
+                  "Accept": "application/json",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+                  print("Created release:", data.get("html_url", tag))
+          except urllib.error.HTTPError as e:
+              print("Release API error:", e.code, e.read().decode("utf-8", errors="ignore"))
+              raise
+          PY
