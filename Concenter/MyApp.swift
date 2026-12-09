@@ -67,6 +67,15 @@ import SwiftData
                     didMigrate = true
                 }
             }
+            // Migrate legacy absolute PDF paths to container-independent filenames so updates never lose PDFs.
+            let drugs = try context.fetch(FetchDescriptor<LocalDrug>())
+            for drug in drugs {
+                guard let stored = drug.instructionPDFURL, stored.contains("/") else { continue }
+                if let normalized = InstructionPDFStore.normalizedStoredValue(stored) {
+                    drug.instructionPDFURL = normalized
+                    didMigrate = true
+                }
+            }
             if didMigrate { try context.save() }
             return .success(store)
         } catch {

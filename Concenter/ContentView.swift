@@ -265,10 +265,10 @@ struct CalendarView: View {
                     .listRowBackground(Color.clear)
                 }
             }
-            Section {
-                if !todaysSchedules.isEmpty {
-                    let takenCount = todaysSchedules.filter { activeLog(for: $0) != nil }.count
-                    let allDone = takenCount == todaysSchedules.count
+            if !todaysSchedules.isEmpty {
+                let takenCount = todaysSchedules.filter { activeLog(for: $0) != nil }.count
+                let allDone = takenCount == todaysSchedules.count
+                Section {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Label("已服 \(takenCount) / \(todaysSchedules.count)", systemImage: allDone ? "checkmark.seal.fill" : "pills.fill")
@@ -287,11 +287,13 @@ struct CalendarView: View {
                         ProgressView(value: Double(takenCount), total: Double(max(1, todaysSchedules.count)))
                             .tint(allDone ? .green : .teal)
                     }
-                    .padding(12)
+                    .padding(14)
                     .concenterGlassCard(tint: allDone ? .green : .teal)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     .listRowBackground(Color.clear)
                 }
+            }
+            Section {
                 if isLoading { ProgressView().frame(maxWidth: .infinity) }
                 else if todaysSchedules.isEmpty { ContentUnavailableView("今天没有提醒", systemImage: "checkmark.circle") }
                 ForEach(todaysSchedules) { item in
@@ -1562,8 +1564,7 @@ struct DrugLibraryView: View {
     @State private var error: String?
 
     private func hasPDF(_ drug: Drug) -> Bool {
-        guard let path = drug.instructionPDFURL, !path.isEmpty else { return false }
-        return FileManager.default.fileExists(atPath: path)
+        InstructionPDFStore.resolveURL(drug.instructionPDFURL) != nil
     }
 
     private var drugs: [Drug] {
@@ -1696,8 +1697,7 @@ struct DrugDetailView: View {
     @State private var isUploading = false
 
     private var availablePDFURL: URL? {
-        guard let path = drug.instructionPDFURL, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
-        return URL(fileURLWithPath: path)
+        InstructionPDFStore.resolveURL(drug.instructionPDFURL)
     }
 
     var body: some View {
@@ -1804,7 +1804,7 @@ struct DrugDetailView: View {
                     self.error = error.localizedDescription
                     return
                 }
-                let pdfPath = localDrug.instructionPDFURL
+                let pdfPath = InstructionPDFStore.resolvePath(localDrug.instructionPDFURL)
                 let deletedAt = Date.now
                 localDrug.deletedAt = deletedAt
                 localDrug.updatedAt = deletedAt
@@ -1838,8 +1838,9 @@ struct DrugDetailView: View {
                     let localURL = destination.appendingPathComponent("\(drug.id)-\(UUID().uuidString)-\(url.lastPathComponent)")
                     let data = try Data(contentsOf: url)
                     try data.write(to: localURL, options: .atomic)
-                    let oldPDFPath = localDrug.instructionPDFURL
-                    localDrug.instructionPDFURL = localURL.path
+                    let oldPDFPath = InstructionPDFStore.resolvePath(localDrug.instructionPDFURL)
+                    let storedValue = InstructionPDFStore.storageValue(for: localURL)
+                    localDrug.instructionPDFURL = storedValue
                     localDrug.updatedAt = .now
                     do { try modelContext.save() }
                     catch {
@@ -1847,7 +1848,7 @@ struct DrugDetailView: View {
                         try? FileManager.default.removeItem(at: localURL)
                         throw error
                     }
-                    drug.instructionPDFURL = localURL.path
+                    drug.instructionPDFURL = storedValue
                     if let oldPDFPath, oldPDFPath != localURL.path { try? FileManager.default.removeItem(atPath: oldPDFPath) }
                     onChange()
                 } catch { self.error = error.localizedDescription }
@@ -1976,7 +1977,7 @@ struct CustomCurveEditorView: View {
                     TextEditor(text: $pkText)
                         .frame(minHeight: 140)
                     HStack(spacing: 12) {
-                        if let pdfPath = drug.instructionPDFURL, FileManager.default.fileExists(atPath: pdfPath) {
+                        if let pdfPath = InstructionPDFStore.resolvePath(drug.instructionPDFURL) {
                             Button("从已上传说明书提取", systemImage: "doc.text.magnifyingglass") {
                                 extractFromPDF(path: pdfPath)
                             }
@@ -3388,10 +3389,10 @@ struct BatchInstructionImportView: View {
                 let targetURL = destination.appendingPathComponent("\(drug.id)-\(UUID().uuidString)-\(item.originalFilename)")
                 try data.write(to: targetURL, options: .atomic)
                 createdPaths.append(targetURL.path)
-                if let oldPath = drug.instructionPDFURL, oldPath != targetURL.path {
+                if let oldPath = InstructionPDFStore.resolvePath(drug.instructionPDFURL), oldPath != targetURL.path {
                     oldPathsToDelete.append(oldPath)
                 }
-                drug.instructionPDFURL = targetURL.path
+                drug.instructionPDFURL = InstructionPDFStore.storageValue(for: targetURL)
                 drug.updatedAt = .now
                 importedCount += 1
             }

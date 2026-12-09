@@ -667,60 +667,205 @@ struct DeepSeekService {
             apiKey: apiKey,
             systemPrompt: systemPrompt,
             jsonMode: true,
-            temperature: 0.2,
-            maxTokens: 2000
+            temperature: 0.1,
+            maxTokens: 3000
         )
-        return try parsePKCurveResponse(raw, sourceExcerpt: clippedText)
+        if let parsed = try? parsePKCurveResponse(raw, sourceExcerpt: clippedText) {
+            return parsed
+        }
+        // Automatic one-shot strict JSON repair retry when the first response is malformed.
+        let repairPrompt = """
+        你上一次输出的内容不是严格合法的 JSON。请直接输出一个紧凑的纯 JSON 对象（不要任何 Markdown 代码块、不要注释、不要尾随逗号），仅包含 summary、estimated_tmax_hours、estimated_halflife_hours 和 points（20~30个 {"hour":数字,"level":数字} 点，最高峰值 100）。
+
+        原内容参考：
+        \(String(raw.prefix(2500)))
+        """
+        let repairedRaw = try await request(
+            prompt: repairPrompt,
+            apiKey: apiKey,
+            systemPrompt: "你是严格的 JSON 格式化器，只输出单个合法 JSON 对象，禁止输出任何非 JSON 字符。",
+            jsonMode: true,
+            temperature: 0.0,
+            maxTokens: 3000
+        )
+        return try parsePKCurveResponse(repairedRaw, sourceExcerpt: clippedText)
     }
 
     static func parsePKCurveResponse(_ raw: String, sourceExcerpt: String) throws -> CustomPKCurve {
-        let jsonString = extractJSONObject(from: raw)
-        guard let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw APIError.server("DeepSeek 返回的数据不是有效 JSON，请重试。")
-        }
-        guard let rawPoints = (object["points"] ?? object["curve"] ?? object["data"]) as? [[String: Any]], rawPoints.count >= 3 else {
-            throw APIError.server("DeepSeek 未返回足够的曲线采样点，请补充更完整的药代动力学文本后重试。")
-        }
-
         func doubleValue(_ any: Any?) -> Double? {
             if let d = any as? Double { return d }
             if let i = any as? Int { return Double(i) }
-            if let s = any as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if let s = any as? String {
+                let cleaned = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "%", with: "")
+                return Double(cleaned)
+            }
             return nil
         }
 
-        let points: [CustomPKCurvePoint] = rawPoints.compactMap { item in
-            guard let hour = doubleValue(item["hour"] ?? item["time"] ?? item["t"]),
-                  let level = doubleValue(item["level"] ?? item["concentration"] ?? item["value"] ?? item["c"]),
-                  hour.isFinite, level.isFinite, hour >= 0, level >= 0 else { return nil }
-            return CustomPKCurvePoint(hour: hour, level: level)
+        func parsePointsArray(_ rawArray: [Any]) -> [CustomPKCurvePoint] {
+            rawArray.compactMap { element -> CustomPKCurvePoint? in
+                if let item = element as? [String: Any] {
+                    guard let hour = doubleValue(item["hour"] ?? item["hours"] ?? item["time"] ?? item["t"] ?? item["x"]),
+                          let level = doubleValue(item["level"] ?? item["concentration"] ?? item["value"] ?? item["c"] ?? item["y"]),
+                          hour.isFinite, level.isFinite, hour >= 0, level >= 0 else { return nil }
+                    return CustomPKCurvePoint(hour: hour, level: level)
+                }
+                if let pair = element as? [Any], pair.count >= 2,
+                   let hour = doubleValue(pair[0]),
+                   let level = doubleValue(pair[1]),
+                   hour.isFinite, level.isFinite, hour >= 0, level >= 0 {
+                    return CustomPKCurvePoint(hour: hour, level: level)
+                }
+                return nil
+            }
         }
 
-        let summary = (object["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tmax = doubleValue(object["estimated_tmax_hours"])
-        let halflife = doubleValue(object["estimated_halflife_hours"])
+        let candidates = extractJSONCandidates(from: raw)
+        for candidate in candidates {
+            let cleaned = repairCommonJSONIssues(candidate)
+            guard let data = cleaned.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) else { continue }
 
-        let candidate = CustomPKCurve(
-            points: points,
-            summary: summary,
-            sourceExcerpt: sourceExcerpt,
-            estimatedTmaxHours: tmax,
-            estimatedHalflifeHours: halflife,
-            generatedAt: .now
-        )
-        guard let normalized = candidate.normalized(), normalized.points.count >= 3 else {
-            throw APIError.server("生成的曲线采样点无效，请检查药代动力学内容后重试。")
+            if let object = json as? [String: Any] {
+                let rawPointsAny = object["points"] ?? object["curve"] ?? object["data"] ?? object["samples"] ?? object["time_points"] ?? object["concentration_curve"]
+                if let rawArray = rawPointsAny as? [Any] {
+                    let points = parsePointsArray(rawArray)
+                    let summary = (object["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tmax = doubleValue(object["estimated_tmax_hours"] ?? object["tmax_hours"] ?? object["tmax"])
+                    let halflife = doubleValue(object["estimated_halflife_hours"] ?? object["halflife_hours"] ?? object["half_life_hours"] ?? object["halflife"])
+                    let curve = CustomPKCurve(
+                        points: points,
+                        summary: summary,
+                        sourceExcerpt: sourceExcerpt,
+                        estimatedTmaxHours: tmax,
+                        estimatedHalflifeHours: halflife,
+                        generatedAt: .now
+                    )
+                    if let normalized = curve.normalized(), normalized.points.count >= 3 {
+                        return normalized
+                    }
+                }
+            } else if let topArray = json as? [Any] {
+                let points = parsePointsArray(topArray)
+                let curve = CustomPKCurve(
+                    points: points,
+                    summary: nil,
+                    sourceExcerpt: sourceExcerpt,
+                    estimatedTmaxHours: nil,
+                    estimatedHalflifeHours: nil,
+                    generatedAt: .now
+                )
+                if let normalized = curve.normalized(), normalized.points.count >= 3 {
+                    return normalized
+                }
+            }
         }
-        return normalized
+
+        // Last-resort regex recovery for truncated or slightly malformed JSON streams.
+        let recovered = extractPointsByRegex(from: raw)
+        if recovered.count >= 3 {
+            let curve = CustomPKCurve(
+                points: recovered,
+                summary: "由 DeepSeek 返回的曲线采样点自动解析生成",
+                sourceExcerpt: sourceExcerpt,
+                estimatedTmaxHours: nil,
+                estimatedHalflifeHours: nil,
+                generatedAt: .now
+            )
+            if let normalized = curve.normalized(), normalized.points.count >= 3 {
+                return normalized
+            }
+        }
+
+        let preview = raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)
+        throw APIError.server("DeepSeek 返回的数据不是有效 JSON（片段：\(preview)），请重试。")
     }
 
-    private static func extractJSONObject(from text: String) -> String {
+    private static func extractJSONCandidates(from text: String) -> [String] {
+        var results: [String] = []
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end {
-            return String(trimmed[start...end])
+        results.append(trimmed)
+
+        // 1. Extract ```json ... ``` or ``` ... ``` fenced blocks
+        if let fenceRegex = try? NSRegularExpression(pattern: #"```(?:json)?\s*([\s\S]*?)```"#, options: [.caseInsensitive]) {
+            let matches = fenceRegex.matches(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed))
+            for match in matches {
+                if let range = Range(match.range(at: 1), in: trimmed) {
+                    results.append(String(trimmed[range]).trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
         }
-        return trimmed
+
+        // 2. Balanced brace extraction for the first complete top-level JSON object or array
+        for (openChar, closeChar): (Character, Character) in [("{", "}"), ("[", "]")] {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var startIdx: String.Index?
+            var idx = trimmed.startIndex
+            while idx < trimmed.endIndex {
+                let ch = trimmed[idx]
+                if inString {
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { inString = false }
+                } else {
+                    if ch == "\"" { inString = true }
+                    else if ch == openChar {
+                        if depth == 0 { startIdx = idx }
+                        depth += 1
+                    } else if ch == closeChar && depth > 0 {
+                        depth -= 1
+                        if depth == 0, let s = startIdx {
+                            results.append(String(trimmed[s...idx]))
+                            break
+                        }
+                    }
+                }
+                idx = trimmed.index(after: idx)
+            }
+        }
+
+        // 3. Broadest { ... } fallback
+        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end {
+            results.append(String(trimmed[start...end]))
+        }
+        return results
+    }
+
+    private static func repairCommonJSONIssues(_ text: String) -> String {
+        var s = text
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "“", with: "\"")
+            .replacingOccurrences(of: "”", with: "\"")
+        // Remove trailing commas before } or ]
+        if let trailingComma = try? NSRegularExpression(pattern: #",\s*([}\]])"#) {
+            s = trailingComma.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+        }
+        return s
+    }
+
+    private static func extractPointsByRegex(from text: String) -> [CustomPKCurvePoint] {
+        let patterns = [
+            #""(?:hour|hours|time|t)"\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*"(?:level|concentration|value|c)"\s*:\s*([0-9]+(?:\.[0-9]+)?)"#,
+            #""(?:level|concentration|value|c)"\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*"(?:hour|hours|time|t)"\s*:\s*([0-9]+(?:\.[0-9]+)?)"#
+        ]
+        for (idx, pattern) in patterns.enumerated() {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            let points: [CustomPKCurvePoint] = matches.compactMap { m in
+                guard let r1 = Range(m.range(at: 1), in: text),
+                      let r2 = Range(m.range(at: 2), in: text),
+                      let v1 = Double(text[r1]), let v2 = Double(text[r2]) else { return nil }
+                let hour = idx == 0 ? v1 : v2
+                let level = idx == 0 ? v2 : v1
+                guard hour.isFinite, level.isFinite, hour >= 0, level >= 0 else { return nil }
+                return CustomPKCurvePoint(hour: hour, level: level)
+            }
+            if points.count >= 3 { return points }
+        }
+        return []
     }
 }
 

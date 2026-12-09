@@ -80,10 +80,9 @@ enum LocalStorageService {
         pdfDrugDescriptor.propertiesToFetch = [\.instructionPDFURL]
         let drugsWithPDF = try context.fetch(pdfDrugDescriptor)
         let referencedPDFPaths = Set(drugsWithPDF.compactMap { drug -> String? in
-            guard let path = drug.instructionPDFURL, !path.isEmpty else { return nil }
-            let url = URL(fileURLWithPath: path).standardizedFileURL
-            guard url.pathExtension.lowercased() == "pdf" else { return nil }
-            return url.path
+            guard let resolved = InstructionPDFStore.resolveURL(drug.instructionPDFURL) else { return nil }
+            guard resolved.pathExtension.lowercased() == "pdf" else { return nil }
+            return resolved.standardizedFileURL.path
         })
 
         let storeURL = context.container.configurations.first?.url

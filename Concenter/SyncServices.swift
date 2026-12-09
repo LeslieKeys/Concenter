@@ -344,7 +344,7 @@ enum WebDAVSyncService {
         var localPDFPaths: [String: String] = [:]
         let syncDrugs = drugs.map { drug -> SyncDrug in
             var pdfFilename: String?
-            if drug.deletedAt == nil, let path = drug.instructionPDFURL, FileManager.default.fileExists(atPath: path) {
+            if drug.deletedAt == nil, let path = InstructionPDFStore.resolvePath(drug.instructionPDFURL) {
                 let leaf = URL(fileURLWithPath: path).lastPathComponent
                 let prefix = "\(drug.id)-"
                 let filename = leaf.hasPrefix(prefix) ? leaf : "\(prefix)\(leaf)"
@@ -431,12 +431,13 @@ enum WebDAVSyncService {
         let currentDrugs = try context.fetch(FetchDescriptor<LocalDrug>())
         for item in package.drugs {
             let existing = currentDrugs.first(where: { $0.id == item.id })
-            let existingHasValidPDF = existing?.instructionPDFURL.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            let existingResolvedPath = InstructionPDFStore.resolvePath(existing?.instructionPDFURL)
+            let existingHasValidPDF = existingResolvedPath != nil
             let needsPDFBackfill = item.deletedAt == nil && item.pdfFilename != nil && !existingHasValidPDF
             if let existing, existing.updatedAt >= item.updatedAt, !needsPDFBackfill { continue }
             if let deletedAt = item.deletedAt {
                 let drug = existing ?? LocalDrug(id: item.id, name: item.name)
-                let path = drug.instructionPDFURL
+                let path = InstructionPDFStore.resolvePath(drug.instructionPDFURL)
                 drug.deletedAt = deletedAt
                 drug.updatedAt = item.updatedAt
                 drug.instructionPDFURL = nil
@@ -444,15 +445,14 @@ enum WebDAVSyncService {
                 if let path { filesToDelete.append(path) }
                 continue
             }
-            let pdfPath: String?
+            let pdfStoredValue: String?
             if let filename = item.pdfFilename {
                 let leaf = URL(fileURLWithPath: filename).lastPathComponent
-                if let currentPath = existing?.instructionPDFURL,
-                   FileManager.default.fileExists(atPath: currentPath),
+                if let currentPath = existingResolvedPath,
                    URL(fileURLWithPath: currentPath).lastPathComponent == leaf
                        || URL(fileURLWithPath: currentPath).lastPathComponent.hasSuffix("-\(leaf)")
                        || leaf.hasSuffix("-\(URL(fileURLWithPath: currentPath).lastPathComponent)") {
-                    pdfPath = currentPath
+                    pdfStoredValue = InstructionPDFStore.storageValue(for: URL(fileURLWithPath: currentPath))
                 } else if let data = try await downloadRemotePDF(filename: filename, inlinePDFs: package.pdfs, base: base, config: config) {
                     try FileManager.default.createDirectory(at: pdfDirectory, withIntermediateDirectories: true)
                     // Always write to a brand-new unique path so rollback never deletes an existing referenced PDF.
@@ -460,29 +460,30 @@ enum WebDAVSyncService {
                     try data.write(to: url, options: .atomic)
                     filesCreated.append(url.path)
                     downloadedPDFCount += 1
-                    pdfPath = url.path
+                    pdfStoredValue = InstructionPDFStore.storageValue(for: url)
                 } else {
-                    pdfPath = existing?.instructionPDFURL
+                    pdfStoredValue = InstructionPDFStore.normalizedStoredValue(existing?.instructionPDFURL)
                 }
             } else {
-                pdfPath = existing?.instructionPDFURL
+                pdfStoredValue = InstructionPDFStore.normalizedStoredValue(existing?.instructionPDFURL)
             }
             if let drug = existing, drug.updatedAt >= item.updatedAt {
-                drug.instructionPDFURL = pdfPath
+                drug.instructionPDFURL = pdfStoredValue
                 continue
             }
             let values = (name: item.name, trade: item.tradeName, approval: item.approvalNumber, company: item.companyCN,
                 companyEN: item.companyEN, mah: item.mahCN, mahEN: item.mahEN, form: item.dosageForm, specification: item.specification,
-                code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfPath, customCurve: item.customCurveJSON, stock: item.remainingStock, lowStock: item.lowStockThreshold, date: item.updatedAt)
+                code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfStoredValue, customCurve: item.customCurveJSON, stock: item.remainingStock, lowStock: item.lowStockThreshold, date: item.updatedAt)
             if let drug = currentDrugs.first(where: { $0.id == item.id }) {
-                let previousPDFPath = drug.instructionPDFURL
+                let previousPDFPath = InstructionPDFStore.resolvePath(drug.instructionPDFURL)
                 drug.name = values.name; drug.tradeName = values.trade; drug.approvalNumber = values.approval; drug.companyCN = values.company
                 drug.companyEN = values.companyEN; drug.mahCN = values.mah; drug.mahEN = values.mahEN; drug.dosageForm = values.form
                 drug.specification = values.specification; drug.drugCode = values.code; drug.drugCodeRemark = values.remark
                 drug.halflifeHours = values.half; drug.tmaxHours = values.peak; drug.instructionPDFURL = values.pdf; drug.customCurveJSON = values.customCurve
                 drug.remainingStock = values.stock; drug.lowStockThreshold = values.lowStock; drug.updatedAt = values.date
                 drug.deletedAt = nil
-                if let previousPDFPath, previousPDFPath != values.pdf { filesToDelete.append(previousPDFPath) }
+                let newResolvedPath = InstructionPDFStore.resolvePath(values.pdf)
+                if let previousPDFPath, previousPDFPath != newResolvedPath { filesToDelete.append(previousPDFPath) }
             } else {
                 context.insert(LocalDrug(id: item.id, name: values.name, tradeName: values.trade, approvalNumber: values.approval,
                     companyCN: values.company, companyEN: values.companyEN, mahCN: values.mah, mahEN: values.mahEN, dosageForm: values.form,
@@ -552,12 +553,13 @@ enum WebDAVSyncService {
         let currentDrugs = try context.fetch(FetchDescriptor<LocalDrug>())
         let remoteDrugIDs = Set(package.drugs.map(\.id))
         for existing in currentDrugs where !remoteDrugIDs.contains(existing.id) {
-            if let path = existing.instructionPDFURL { filesToDelete.append(path) }
+            if let path = InstructionPDFStore.resolvePath(existing.instructionPDFURL) { filesToDelete.append(path) }
             context.delete(existing)
         }
         for item in package.drugs {
             let existing = currentDrugs.first { $0.id == item.id }
-            let pdfPath: String?
+            let pdfStoredValue: String?
+            let newResolvedPath: String?
             if item.deletedAt == nil,
                let filename = item.pdfFilename,
                let data = try await downloadRemotePDF(filename: filename, inlinePDFs: package.pdfs, base: base, config: config) {
@@ -567,18 +569,20 @@ enum WebDAVSyncService {
                 let url = pdfDirectory.appendingPathComponent("\(UUID().uuidString)-\(leaf)")
                 try data.write(to: url, options: .atomic)
                 filesCreated.append(url.path)
-                pdfPath = url.path
+                pdfStoredValue = InstructionPDFStore.storageValue(for: url)
+                newResolvedPath = url.path
             } else {
-                pdfPath = nil
+                pdfStoredValue = nil
+                newResolvedPath = nil
             }
             if let drug = existing {
-                if let oldPath = drug.instructionPDFURL, oldPath != pdfPath { filesToDelete.append(oldPath) }
+                if let oldPath = InstructionPDFStore.resolvePath(drug.instructionPDFURL), oldPath != newResolvedPath { filesToDelete.append(oldPath) }
                 drug.name = item.name; drug.tradeName = item.tradeName; drug.approvalNumber = item.approvalNumber
                 drug.companyCN = item.companyCN; drug.companyEN = item.companyEN; drug.mahCN = item.mahCN
                 drug.mahEN = item.mahEN; drug.dosageForm = item.dosageForm; drug.specification = item.specification
                 drug.drugCode = item.drugCode; drug.drugCodeRemark = item.drugCodeRemark
                 drug.halflifeHours = item.halflifeHours; drug.tmaxHours = item.tmaxHours
-                drug.instructionPDFURL = pdfPath; drug.customCurveJSON = item.customCurveJSON
+                drug.instructionPDFURL = pdfStoredValue; drug.customCurveJSON = item.customCurveJSON
                 drug.remainingStock = item.remainingStock; drug.lowStockThreshold = item.lowStockThreshold
                 drug.updatedAt = item.updatedAt; drug.deletedAt = item.deletedAt
             } else {
@@ -587,7 +591,7 @@ enum WebDAVSyncService {
                     companyCN: item.companyCN, companyEN: item.companyEN, mahCN: item.mahCN, mahEN: item.mahEN,
                     dosageForm: item.dosageForm, specification: item.specification, drugCode: item.drugCode,
                     drugCodeRemark: item.drugCodeRemark, halflifeHours: item.halflifeHours, tmaxHours: item.tmaxHours,
-                    instructionPDFURL: pdfPath, customCurveJSON: item.customCurveJSON,
+                    instructionPDFURL: pdfStoredValue, customCurveJSON: item.customCurveJSON,
                     remainingStock: item.remainingStock, lowStockThreshold: item.lowStockThreshold, updatedAt: item.updatedAt
                 )
                 drug.deletedAt = item.deletedAt

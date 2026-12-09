@@ -300,3 +300,46 @@ enum StockTracker {
         return String(format: "%02d:%02d", hour, minute)
     }
 }
+
+/// Manages drug instruction PDFs using relative filenames inside `Application Support/DrugInstructions/`
+/// so references survive iOS sandbox container UUID changes across app updates.
+enum InstructionPDFStore {
+    nonisolated static var directory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DrugInstructions", isDirectory: true)
+    }
+
+    nonisolated static func storageValue(for fileURL: URL) -> String {
+        fileURL.lastPathComponent
+    }
+
+    nonisolated static func normalizedStoredValue(_ stored: String?) -> String? {
+        guard let stored = stored?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty else { return nil }
+        let leaf = URL(fileURLWithPath: stored).lastPathComponent
+        return leaf.isEmpty ? nil : leaf
+    }
+
+    nonisolated static func resolveURL(_ stored: String?) -> URL? {
+        guard let stored = stored?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty else { return nil }
+        let fm = FileManager.default
+        let leaf = URL(fileURLWithPath: stored).lastPathComponent
+        if !leaf.isEmpty {
+            let candidate = directory.appendingPathComponent(leaf).standardizedFileURL
+            if fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        // Fallback for any legacy absolute path still valid in the current container.
+        if stored.hasPrefix("/") {
+            let legacy = URL(fileURLWithPath: stored).standardizedFileURL
+            if fm.fileExists(atPath: legacy.path) {
+                return legacy
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func resolvePath(_ stored: String?) -> String? {
+        resolveURL(stored)?.path
+    }
+}
