@@ -61,7 +61,9 @@ enum ReminderService {
         refreshGeneration += 1
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
-        let ids = pending.map(\.identifier).filter { $0.hasPrefix("schedule-") || $0.hasPrefix("snooze-") }
+        let ids = pending.map(\.identifier).filter {
+            $0.hasPrefix("schedule-") || $0.hasPrefix("snooze-") || $0.hasPrefix("expiry-")
+        }
         if !ids.isEmpty {
             center.removePendingNotificationRequests(withIdentifiers: ids)
         }
@@ -75,7 +77,9 @@ enum ReminderService {
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
         guard generation == refreshGeneration else { return }
-        center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("schedule-") })
+        center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter {
+            $0.hasPrefix("schedule-") || $0.hasPrefix("expiry-")
+        })
         guard try context.fetch(FetchDescriptor<LocalPreferences>()).first?.notificationsEnabled != false else { return }
         let now = Date.now
         let calendar = Calendar.current
@@ -113,7 +117,46 @@ enum ReminderService {
                 }
             }
         }
-        let otherCount = pending.filter { !$0.identifier.hasPrefix("schedule-") }.count
+        // Schedule medication expiry alerts (30 days before, 7 days before, and on expiry day at 09:00)
+        let activeDrugsByID = Dictionary(
+            ((try? context.fetch(FetchDescriptor<LocalDrug>())) ?? [])
+                .filter { $0.deletedAt == nil }
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let traceRecords = ((try? context.fetch(FetchDescriptor<LocalTraceRecord>())) ?? [])
+            .filter { $0.deletedAt == nil && $0.expiryDateValue != nil }
+        var scheduledExpiryKeys = Set<String>()
+        for record in traceRecords {
+            if let drugID = record.drugID, let drug = activeDrugsByID[drugID],
+               let stock = drug.remainingStock, stock <= 0 {
+                continue
+            }
+            guard let expiryDate = record.expiryDateValue, let expText = record.expireDate else { continue }
+            for leadDays in [30, 7, 0] {
+                let dedupKey = "\(record.drugName)|\(expText)|\(leadDays)"
+                guard scheduledExpiryKeys.insert(dedupKey).inserted else { continue }
+                guard let alertDay = calendar.date(byAdding: .day, value: -leadDays, to: calendar.startOfDay(for: expiryDate)),
+                      let triggerDate = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: alertDay),
+                      triggerDate > now else { continue }
+                let content = UNMutableNotificationContent()
+                if leadDays == 0 {
+                    content.title = "药品今日到期"
+                    content.body = "\(record.drugName)（有效期至 \(expText)）今日到期，请勿继续服用过期药品。"
+                } else {
+                    content.title = "药品临期提醒（还剩 \(leadDays) 天）"
+                    let batchPart = record.batchNo.map { "批号 \($0) · " } ?? ""
+                    content.body = "\(record.drugName)（\(batchPart)有效期至 \(expText)）即将过期，请及时检查或更换。"
+                }
+                content.sound = .default
+                let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: triggerDate)
+                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+                let safeID = "\(record.traceCode.prefix(16))-\(leadDays)-g\(generation)"
+                requests.append((triggerDate, UNNotificationRequest(identifier: "expiry-\(safeID)", content: content, trigger: trigger)))
+            }
+        }
+
+        let otherCount = pending.filter { !$0.identifier.hasPrefix("schedule-") && !$0.identifier.hasPrefix("expiry-") }.count
         let availableSlots = max(0, 64 - otherCount)
         let sortedRequests = requests.sorted(by: { $0.date < $1.date })
         let didTruncate = sortedRequests.count > availableSlots && availableSlots >= 1

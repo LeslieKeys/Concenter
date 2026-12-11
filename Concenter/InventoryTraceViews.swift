@@ -192,8 +192,16 @@ struct DrugTraceScanSheet: View {
     @Query(sort: \LocalDrug.name) private var allDrugs: [LocalDrug]
     @Query(sort: \LocalTraceRecord.scannedAt, order: .reverse) private var allTraceRecords: [LocalTraceRecord]
 
-    var preselectedDrug: LocalDrug? = nil
+    enum EntryMode: String, CaseIterable, Identifiable {
+        case scan = "扫码入库"
+        case looseManual = "散片 / 手动入库"
+        var id: String { rawValue }
+    }
 
+    var preselectedDrug: LocalDrug? = nil
+    var initialMode: EntryMode = .scan
+
+    @State private var entryMode: EntryMode = .scan
     @State private var manualCode = ""
     @State private var scannedCode = ""
     @State private var isScanning = true
@@ -215,11 +223,16 @@ struct DrugTraceScanSheet: View {
     @State private var quantityText = "1"
     @State private var unitText = "片"
     @State private var batchNoText = ""
+    @State private var trackExpiry = true
+    @State private var produceDatePicker: Date = Calendar.current.startOfDay(for: .now)
+    @State private var shelfLifeValueText = "24"
+    @State private var shelfLifeUnit: ShelfLifeUnit = .months
     @State private var produceDateText = ""
     @State private var expireDateText = ""
     @State private var factoryNameText = ""
     @State private var approvalNoText = ""
     @State private var pkgSpecText = ""
+    @State private var looseRemarkText = ""
 
     @State private var successBanner: String?
     @State private var saveError: String?
@@ -241,6 +254,25 @@ struct DrugTraceScanSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    Picker("入库方式", selection: $entryMode) {
+                        ForEach(EntryMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: entryMode) { _, newMode in
+                        saveError = nil
+                        successBanner = nil
+                        if newMode == .looseManual {
+                            isScanning = false
+                            if expireDateText.isEmpty {
+                                recalculateExpiryFromShelfLife()
+                            }
+                        } else if scannedCode.isEmpty {
+                            isScanning = true
+                        }
+                    }
+
                     if let successBanner {
                         HStack(spacing: 10) {
                             Image(systemName: "checkmark.circle.fill")
@@ -249,7 +281,7 @@ struct DrugTraceScanSheet: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.primary)
                             Spacer()
-                            Button("继续扫下一盒") {
+                            Button(entryMode == .scan ? "继续扫下一盒" : "继续添加") {
                                 resetForNextScan()
                             }
                             .font(.caption.weight(.semibold))
@@ -261,18 +293,20 @@ struct DrugTraceScanSheet: View {
                         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.green.opacity(0.35), lineWidth: 1))
                     }
 
-                    scannerCard
-
-                    manualEntryCard
-
-                    if !scannedCode.isEmpty {
+                    if entryMode == .scan {
+                        scannerCard
+                        manualEntryCard
+                        if !scannedCode.isEmpty {
+                            resultAndStockInCard
+                        }
+                    } else {
                         resultAndStockInCard
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
             }
-            .navigationTitle("扫码入库与溯源")
+            .navigationTitle(entryMode == .scan ? "扫码入库与溯源" : "散片 / 手动入库")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -282,9 +316,14 @@ struct DrugTraceScanSheet: View {
                 }
             }
             .onAppear {
+                entryMode = initialMode
+                if initialMode == .looseManual {
+                    isScanning = false
+                    recalculateExpiryFromShelfLife()
+                }
                 if let preselectedDrug, selectedDrugID == nil {
                     selectedDrugID = preselectedDrug.id
-                    if let pack = preselectedDrug.packSize, pack > 0 {
+                    if initialMode == .scan, let pack = preselectedDrug.packSize, pack > 0 {
                         quantityText = DrugTraceHelper.formatQuantity(pack)
                     }
                     unitText = DrugTraceHelper.defaultUnit(for: preselectedDrug)
@@ -421,23 +460,40 @@ struct DrugTraceScanSheet: View {
 
     private var resultAndStockInCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Trace code header
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("药品追溯码")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(scannedCode)
-                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                        .textSelection(.enabled)
+            if entryMode == .scan {
+                // Trace code header
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("药品追溯码")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(scannedCode)
+                            .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                            .textSelection(.enabled)
+                    }
+                    Spacer()
+                    if isLookingUp {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if DrugTraceHelper.isChina20DigitTraceCode(scannedCode) {
+                        Text("20位国药追溯码")
+                            .concenterTag(color: .teal)
+                    }
                 }
-                Spacer()
-                if isLookingUp {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if DrugTraceHelper.isChina20DigitTraceCode(scannedCode) {
-                    Text("20位国药追溯码")
-                        .concenterTag(color: .teal)
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "pills.fill")
+                        .font(.title3)
+                        .foregroundStyle(.indigo)
+                        .frame(width: 34, height: 34)
+                        .background(Color.indigo.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("散片 / 手动入库")
+                            .font(.subheadline.weight(.semibold))
+                        Text("无药盒或拆板散片可直接填写数量、生产日期与保质期，自动开启临期提醒。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -531,10 +587,10 @@ struct DrugTraceScanSheet: View {
                 // Quantity & Unit
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("本次入库数量（每盒装量）")
+                        Text(entryMode == .scan ? "本次入库数量（每盒装量）" : "散片 / 手动入库数量")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("如 14 或 30", text: $quantityText)
+                        TextField(entryMode == .scan ? "如 14 或 30" : "如 6 或 0.5", text: $quantityText)
                             #if os(iOS)
                             .keyboardType(.decimalPad)
                             #endif
@@ -554,19 +610,97 @@ struct DrugTraceScanSheet: View {
                     }
                 }
 
+                // Production date & Shelf life (auto-calculates expiry date & schedules alerts)
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("记录生产日期与保质期（临期提醒）", isOn: $trackExpiry)
+                        .font(.subheadline.weight(.medium))
+                        .onChange(of: trackExpiry) { _, enabled in
+                            if enabled && expireDateText.isEmpty {
+                                recalculateExpiryFromShelfLife()
+                            }
+                        }
+
+                    if trackExpiry {
+                        DatePicker("生产日期", selection: $produceDatePicker, displayedComponents: .date)
+                            .font(.subheadline)
+                            .onChange(of: produceDatePicker) { _, _ in
+                                recalculateExpiryFromShelfLife()
+                            }
+
+                        HStack(spacing: 10) {
+                            Text("保质期")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            TextField("如 24", text: $shelfLifeValueText)
+                                #if os(iOS)
+                                .keyboardType(.numberPad)
+                                #endif
+                                .frame(width: 72)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .onChange(of: shelfLifeValueText) { _, _ in
+                                    recalculateExpiryFromShelfLife()
+                                }
+                            Picker("单位", selection: $shelfLifeUnit) {
+                                ForEach(ShelfLifeUnit.allCases) { unit in
+                                    Text(unit.rawValue).tag(unit)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: shelfLifeUnit) { _, _ in
+                                recalculateExpiryFromShelfLife()
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Text("有效期至")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            TextField("YYYY-MM-DD（自动计算或手填）", text: $expireDateText)
+                                #if os(iOS)
+                                .keyboardType(.numbersAndPunctuation)
+                                #endif
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        if let daysLeft = DrugTraceHelper.daysUntilExpiry(expireDate: expireDateText) {
+                            HStack(spacing: 6) {
+                                Image(systemName: daysLeft < 0 ? "exclamationmark.octagon.fill" : (daysLeft <= 30 ? "clock.badge.exclamationmark" : "bell.badge.fill"))
+                                    .font(.caption)
+                                if daysLeft < 0 {
+                                    Text("该批次已过期 \(abs(daysLeft)) 天，请勿服用")
+                                } else if daysLeft == 0 {
+                                    Text("该批次今日到期")
+                                } else if daysLeft <= 30 {
+                                    Text("已进入临期（剩余 \(daysLeft) 天），将立即提醒并推送到期通知")
+                                } else {
+                                    Text("剩余 \(daysLeft) 天，将在到期前 30 天、7 天及当天 09:00 推送临期提醒")
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(daysLeft < 0 ? .red : (daysLeft <= 30 ? .orange : .teal))
+                        }
+                    }
+                }
+                .padding(12)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if entryMode == .looseManual {
+                    TextField("散片备注 / 批号（选填，如 拆盒散片）", text: $looseRemarkText)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
                 // Batch & Expiry details
-                DisclosureGroup("批次与溯源详情（选填 / 自动填充）") {
+                DisclosureGroup("更多批次与厂商信息（选填）") {
                     VStack(spacing: 10) {
                         HStack(spacing: 10) {
                             TextField("批号（如 250301）", text: $batchNoText)
-                                .padding(.horizontal, 10).padding(.vertical, 8)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            TextField("有效期至（YYYY-MM-DD）", text: $expireDateText)
-                                .padding(.horizontal, 10).padding(.vertical, 8)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        HStack(spacing: 10) {
-                            TextField("生产日期（YYYY-MM-DD）", text: $produceDateText)
                                 .padding(.horizontal, 10).padding(.vertical, 8)
                                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             TextField("包装规格（如 14片/盒）", text: $pkgSpecText)
@@ -594,7 +728,7 @@ struct DrugTraceScanSheet: View {
                 Button {
                     confirmStockIn()
                 } label: {
-                    Label("确认入库并记录溯源", systemImage: "plus.circle.fill")
+                    Label(entryMode == .scan ? "确认入库并记录溯源" : "确认散片入库", systemImage: "plus.circle.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
@@ -607,6 +741,15 @@ struct DrugTraceScanSheet: View {
         .concenterGlassCard(tint: .teal)
     }
 
+    private func recalculateExpiryFromShelfLife() {
+        produceDateText = DrugTraceHelper.formatISODate(produceDatePicker)
+        if let val = Int(shelfLifeValueText.trimmingCharacters(in: .whitespacesAndNewlines)),
+           val > 0,
+           let computed = DrugTraceHelper.calculateExpiryDate(from: produceDatePicker, value: val, unit: shelfLifeUnit) {
+            expireDateText = DrugTraceHelper.formatISODate(computed)
+        }
+    }
+
     private func resetForNextScan() {
         scannedCode = ""
         manualCode = ""
@@ -617,12 +760,18 @@ struct DrugTraceScanSheet: View {
         saveError = nil
         successBanner = nil
         batchNoText = ""
+        looseRemarkText = ""
         produceDateText = ""
         expireDateText = ""
         factoryNameText = ""
         approvalNoText = ""
         pkgSpecText = ""
-        isScanning = true
+        if entryMode == .looseManual {
+            recalculateExpiryFromShelfLife()
+            isScanning = false
+        } else {
+            isScanning = true
+        }
     }
 
     private func applyDefaults(from drug: LocalDrug) {
@@ -687,8 +836,17 @@ struct DrugTraceScanSheet: View {
 
     private func applyRemoteInfo(_ info: DrugTraceInfo) {
         if let batch = info.batchNo { batchNoText = batch }
-        if let prod = info.produceDate { produceDateText = prod }
-        if let exp = info.expireDate { expireDateText = exp }
+        if let prod = info.produceDate {
+            produceDateText = prod
+            if let parsedDate = LocalSchedule.localDate(prod) {
+                produceDatePicker = parsedDate
+            }
+            trackExpiry = true
+        }
+        if let exp = info.expireDate {
+            expireDateText = exp
+            trackExpiry = true
+        }
         if let factory = info.factoryName { factoryNameText = factory }
         if let approval = info.approvalNumber { approvalNoText = approval }
         if let pkg = info.pkgSpec { pkgSpecText = pkg }
@@ -737,7 +895,21 @@ struct DrugTraceScanSheet: View {
             return
         }
         let unit = unitText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "份" : unitText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefix7 = DrugTraceHelper.tracePrefix7(scannedCode)
+        let isLooseManual = (entryMode == .looseManual)
+        let effectiveTraceCode = isLooseManual ? DrugTraceHelper.generateManualTraceCode(prefix: "LOOSE") : scannedCode
+        let prefix7 = isLooseManual ? nil : DrugTraceHelper.tracePrefix7(effectiveTraceCode)
+
+        let effectiveProduceDate: String? = trackExpiry
+            ? (produceDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? DrugTraceHelper.formatISODate(produceDatePicker))
+            : nil
+        let effectiveExpireDate: String? = trackExpiry
+            ? expireDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            : nil
+        let effectiveBatchNo: String? = batchNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? looseRemarkText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let effectivePkgSpec: String = pkgSpecText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (isLooseManual ? "散片手动入库" : "")
+            : pkgSpecText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let targetDrug: LocalDrug
         if createNewDrug {
@@ -755,10 +927,10 @@ struct DrugTraceScanSheet: View {
                 companyCN: factoryNameText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                 dosageForm: newDrugForm.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                 specification: newDrugSpec.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                drugCode: prefix7 ?? scannedCode,
+                drugCode: isLooseManual ? nil : (prefix7 ?? effectiveTraceCode),
                 remainingStock: addedQty,
                 lowStockThreshold: max(5, (addedQty * 0.2).rounded()),
-                packSize: addedQty,
+                packSize: isLooseManual ? nil : addedQty,
                 stockUnit: unit,
                 updatedAt: .now
             )
@@ -771,14 +943,14 @@ struct DrugTraceScanSheet: View {
             }
             let current = (drug.remainingStock?.isFinite == true) ? (drug.remainingStock ?? 0) : 0
             drug.remainingStock = ((current + addedQty) * 100).rounded() / 100
-            if drug.packSize == nil || (drug.packSize ?? 0) <= 0 {
+            if !isLooseManual && (drug.packSize == nil || (drug.packSize ?? 0) <= 0) {
                 drug.packSize = addedQty
             }
             if (drug.stockUnit ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 drug.stockUnit = unit
             }
-            if (drug.drugCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                drug.drugCode = prefix7 ?? scannedCode
+            if !isLooseManual && (drug.drugCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                drug.drugCode = prefix7 ?? effectiveTraceCode
             }
             if (drug.approvalNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let approval = approvalNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
@@ -788,38 +960,40 @@ struct DrugTraceScanSheet: View {
             targetDrug = drug
         }
 
+        let recordSource = isLooseManual ? "manual_loose" : (remoteInfo?.source ?? "local")
+
         // Upsert trace record (handles previously soft-deleted traceCode cleanly)
-        if let existingSoftDeleted = allTraceRecords.first(where: { $0.traceCode == scannedCode }) {
+        if let existingSoftDeleted = allTraceRecords.first(where: { $0.traceCode == effectiveTraceCode }) {
             existingSoftDeleted.drugID = targetDrug.id
             existingSoftDeleted.drugName = targetDrug.displayName
             existingSoftDeleted.specification = targetDrug.specification ?? newDrugSpec
-            existingSoftDeleted.pkgSpec = pkgSpecText.trimmingCharacters(in: .whitespacesAndNewlines)
+            existingSoftDeleted.pkgSpec = effectivePkgSpec
             existingSoftDeleted.addedQuantity = addedQty
             existingSoftDeleted.unit = unit
-            existingSoftDeleted.batchNo = batchNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            existingSoftDeleted.produceDate = produceDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            existingSoftDeleted.expireDate = expireDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            existingSoftDeleted.batchNo = effectiveBatchNo
+            existingSoftDeleted.produceDate = effectiveProduceDate
+            existingSoftDeleted.expireDate = effectiveExpireDate
             existingSoftDeleted.factoryName = factoryNameText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             existingSoftDeleted.approvalNumber = approvalNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            existingSoftDeleted.source = remoteInfo?.source ?? "local"
+            existingSoftDeleted.source = recordSource
             existingSoftDeleted.scannedAt = .now
             existingSoftDeleted.updatedAt = .now
             existingSoftDeleted.deletedAt = nil
         } else {
             let record = LocalTraceRecord(
-                traceCode: scannedCode,
+                traceCode: effectiveTraceCode,
                 drugID: targetDrug.id,
                 drugName: targetDrug.displayName,
                 specification: targetDrug.specification ?? newDrugSpec,
-                pkgSpec: pkgSpecText.trimmingCharacters(in: .whitespacesAndNewlines),
+                pkgSpec: effectivePkgSpec,
                 addedQuantity: addedQty,
                 unit: unit,
-                batchNo: batchNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                produceDate: produceDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                expireDate: expireDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                batchNo: effectiveBatchNo,
+                produceDate: effectiveProduceDate,
+                expireDate: effectiveExpireDate,
                 factoryName: factoryNameText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                 approvalNumber: approvalNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                source: remoteInfo?.source ?? "local",
+                source: recordSource,
                 scannedAt: .now,
                 updatedAt: .now
             )
@@ -828,13 +1002,16 @@ struct DrugTraceScanSheet: View {
 
         do {
             try context.save()
+            Task { try? await ReminderService.refresh(context: context) }
             #if os(iOS)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             #endif
             let totalStr = DrugTraceHelper.formatQuantity(targetDrug.remainingStock ?? addedQty)
-            successBanner = "已入库「\(targetDrug.name)」+\(DrugTraceHelper.formatQuantity(addedQty))\(unit)，当前余量 \(totalStr)\(unit)"
+            let expiryNote = effectiveExpireDate.map { "（效期 \($0)）" } ?? ""
+            successBanner = "已入库「\(targetDrug.name)」+\(DrugTraceHelper.formatQuantity(addedQty))\(unit)\(expiryNote)，当前余量 \(totalStr)\(unit)"
             scannedCode = ""
             manualCode = ""
+            looseRemarkText = ""
             saveError = nil
         } catch {
             saveError = "保存失败：\(error.localizedDescription)"
@@ -863,9 +1040,12 @@ struct StockManagementView: View {
         var id: String { rawValue }
     }
 
+    var initialSegment: Segment = .overview
+
     @State private var segment: Segment = .overview
     @State private var searchText = ""
     @State private var showScanner = false
+    @State private var scannerInitialMode: DrugTraceScanSheet.EntryMode = .scan
     @State private var scannerDrug: LocalDrug?
     @State private var editingStockDrug: LocalDrug?
     @State private var editStockValue = ""
@@ -944,17 +1124,29 @@ struct StockManagementView: View {
         .navigationTitle("库存与溯源")
         .searchable(text: $searchText, prompt: "搜索药品名、追溯码或批号")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     scannerDrug = nil
+                    scannerInitialMode = .looseManual
+                    showScanner = true
+                } label: {
+                    Label("散片入库", systemImage: "pills.fill")
+                }
+                .help("散片 / 手动添加库存与效期")
+                Button {
+                    scannerDrug = nil
+                    scannerInitialMode = .scan
                     showScanner = true
                 } label: {
                     Label("扫码入库", systemImage: "barcode.viewfinder")
                 }
             }
         }
+        .onAppear {
+            segment = initialSegment
+        }
         .sheet(isPresented: $showScanner) {
-            DrugTraceScanSheet(preselectedDrug: scannerDrug)
+            DrugTraceScanSheet(preselectedDrug: scannerDrug, initialMode: scannerInitialMode)
         }
         .sheet(item: $editingStockDrug) { drug in
             stockEditorSheet(for: drug)
@@ -1070,9 +1262,21 @@ struct StockManagementView: View {
             HStack(spacing: 8) {
                 Button {
                     scannerDrug = drug
+                    scannerInitialMode = .scan
                     showScanner = true
                 } label: {
-                    Label("扫码补货", systemImage: "barcode.viewfinder")
+                    Label("扫码", systemImage: "barcode.viewfinder")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    scannerDrug = drug
+                    scannerInitialMode = .looseManual
+                    showScanner = true
+                } label: {
+                    Label("散片+", systemImage: "pills.fill")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
@@ -1159,15 +1363,33 @@ struct StockManagementView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 Spacer()
-                Text(record.source == "alihealth" ? "码上放心" : "本地匹配")
-                    .concenterTag(color: record.source == "alihealth" ? .green : .teal)
+                let tagInfo: (label: String, color: Color) = {
+                    switch record.source {
+                    case "alihealth": return ("码上放心", .green)
+                    case "manual_loose": return ("散片手动", .indigo)
+                    default: return ("本地匹配", .teal)
+                    }
+                }()
+                Text(tagInfo.label)
+                    .concenterTag(color: tagInfo.color)
             }
             HStack(spacing: 10) {
+                if let prod = record.produceDate, !prod.isEmpty {
+                    Text("生产：\(prod)")
+                }
                 if let batch = record.batchNo, !batch.isEmpty {
                     Text("批号：\(batch)")
                 }
                 if let exp = record.expireDate, !exp.isEmpty {
-                    Text("效期：\(exp)")
+                    let days = DrugTraceHelper.daysUntilExpiry(expireDate: exp)
+                    let expLabel: String = {
+                        guard let days else { return "效期：\(exp)" }
+                        if days < 0 { return "已过期 \(abs(days)) 天（\(exp)）" }
+                        if days == 0 { return "今日到期（\(exp)）" }
+                        if days <= 30 { return "临期剩 \(days) 天（\(exp)）" }
+                        return "效期：\(exp)"
+                    }()
+                    Text(expLabel)
                         .foregroundStyle(record.isExpired ? .red : (record.isExpiringSoon ? .orange : .secondary))
                 }
                 Spacer()
@@ -1183,6 +1405,7 @@ struct StockManagementView: View {
                 record.deletedAt = .now
                 record.updatedAt = .now
                 try? context.save()
+                Task { try? await ReminderService.refresh(context: context) }
             } label: {
                 Label("删除此溯源记录", systemImage: "trash")
             }

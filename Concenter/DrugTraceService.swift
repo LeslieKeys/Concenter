@@ -488,3 +488,48 @@ enum DrugTraceHelper {
         return String(format: "%.2g", rounded)
     }
 }
+
+enum ShelfLifeUnit: String, CaseIterable, Identifiable {
+    case months = "个月"
+    case years = "年"
+    case days = "天"
+    var id: String { rawValue }
+}
+
+extension DrugTraceHelper {
+    nonisolated static func calculateExpiryDate(
+        from produceDate: Date,
+        value: Int,
+        unit: ShelfLifeUnit,
+        calendar: Calendar = .current
+    ) -> Date? {
+        guard value > 0 else { return nil }
+        switch unit {
+        case .months:
+            return calendar.date(byAdding: .month, value: value, to: produceDate)
+        case .years:
+            return calendar.date(byAdding: .year, value: value, to: produceDate)
+        case .days:
+            return calendar.date(byAdding: .day, value: value, to: produceDate)
+        }
+    }
+
+    nonisolated static func formatISODate(_ date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    static func daysUntilExpiry(expireDate: String?, referenceDate: Date = .now, calendar: Calendar = .current) -> Int? {
+        guard let expireDate, !expireDate.isEmpty, let exp = LocalSchedule.localDate(expireDate) else { return nil }
+        let today = calendar.startOfDay(for: referenceDate)
+        let target = calendar.startOfDay(for: exp)
+        return calendar.dateComponents([.day], from: today, to: target).day
+    }
+
+    nonisolated static func generateManualTraceCode(prefix: String = "LOOSE") -> String {
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: .now)
+        let datePart = String(format: "%04d%02d%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
+        let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(6).uppercased()
+        return "\(prefix)-\(datePart)-\(suffix)"
+    }
+}

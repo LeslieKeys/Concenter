@@ -181,9 +181,11 @@ struct CalendarView: View {
     @Query(sort: \LocalSchedule.reminderTime) private var localSchedules: [LocalSchedule]
     @Query private var localLogs: [LocalIntakeLog]
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+    @Query(sort: \LocalTraceRecord.scannedAt, order: .reverse) private var localTraceRecords: [LocalTraceRecord]
     @State private var selectedDate = Calendar.current.startOfDay(for: .now)
     @State private var showingAdd = false
     @State private var showingScanner = false
+    @State private var scannerInitialMode: DrugTraceScanSheet.EntryMode = .scan
     @State private var editingSchedule: LocalSchedule?
     @State private var singleDayRequest: SingleDayMedicationRequest?
     @State private var deleteSingleDayTarget: LocalSchedule?
@@ -232,6 +234,17 @@ struct CalendarView: View {
         return localDrugs.filter { $0.deletedAt == nil && $0.isLowStock && (scheduledIDs.isEmpty || scheduledIDs.contains($0.id)) }
     }
 
+    private var expiringTraceAlerts: [LocalTraceRecord] {
+        let activeByID = drugsByID
+        return localTraceRecords.filter { record in
+            guard record.deletedAt == nil, (record.isExpired || record.isExpiringSoon) else { return false }
+            if let drugID = record.drugID, let drug = activeByID[drugID], let stock = drug.remainingStock, stock <= 0 {
+                return false
+            }
+            return true
+        }
+    }
+
     var body: some View {
         List {
             Section {
@@ -277,6 +290,50 @@ struct CalendarView: View {
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .concenterGlassCard(tint: .orange)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                }
+            }
+            if !expiringTraceAlerts.isEmpty {
+                let hasExpired = expiringTraceAlerts.contains(where: \.isExpired)
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(hasExpired ? "药品已过期提醒" : "药品临期提醒（30天内）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(hasExpired ? .red : .orange)
+                            Spacer()
+                            NavigationLink {
+                                StockManagementView(initialSegment: .alerts)
+                            } label: {
+                                Label("查看全部", systemImage: "clock.badge.exclamationmark")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(hasExpired ? .red : .orange)
+                            }
+                            .fixedSize()
+                        }
+                        ForEach(expiringTraceAlerts.prefix(3), id: \.traceCode) { record in
+                            let days = DrugTraceHelper.daysUntilExpiry(expireDate: record.expireDate)
+                            HStack(spacing: 10) {
+                                Image(systemName: record.isExpired ? "exclamationmark.octagon.fill" : "clock.badge.exclamationmark")
+                                    .foregroundStyle(record.isExpired ? .red : .orange)
+                                    .frame(width: 28, height: 28)
+                                    .background((record.isExpired ? Color.red : Color.orange).opacity(0.14), in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(record.drugName)
+                                        .font(.subheadline.weight(.semibold))
+                                    if let days {
+                                        Text(days < 0 ? "已过期 \(abs(days)) 天（有效期至 \(record.expireDate ?? "")），请勿服用" : (days == 0 ? "今日到期（\(record.expireDate ?? "")）" : "剩余 \(days) 天到期（有效期至 \(record.expireDate ?? "")）"))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .concenterGlassCard(tint: hasExpired ? .red : .orange)
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     .listRowBackground(Color.clear)
                 }
@@ -417,6 +474,7 @@ struct CalendarView: View {
                     }
                 }
                 Button {
+                    scannerInitialMode = .scan
                     showingScanner = true
                 } label: {
                     Label("扫码入库", systemImage: "barcode.viewfinder")
@@ -428,6 +486,15 @@ struct CalendarView: View {
                     }
                     Button("添加当日临时用药", systemImage: "calendar.badge.plus") {
                         singleDayRequest = SingleDayMedicationRequest(date: selectedDate)
+                    }
+                    Divider()
+                    Button("扫码入库与溯源", systemImage: "barcode.viewfinder") {
+                        scannerInitialMode = .scan
+                        showingScanner = true
+                    }
+                    Button("散片 / 手动入库", systemImage: "pills.fill") {
+                        scannerInitialMode = .looseManual
+                        showingScanner = true
                     }
                     #if os(iOS)
                     if isToday && MedicationLiveActivityManager.isEnabled && !todaysSchedules.isEmpty {
@@ -444,7 +511,7 @@ struct CalendarView: View {
             }
         }
         .sheet(isPresented: $showingScanner) {
-            DrugTraceScanSheet()
+            DrugTraceScanSheet(initialMode: scannerInitialMode)
         }
         .sheet(isPresented: $showingAdd) {
             ScheduleEditorView { warning in
