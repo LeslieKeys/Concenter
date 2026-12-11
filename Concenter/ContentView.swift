@@ -1835,6 +1835,8 @@ struct DrugDetailView: View {
     var onChange: () -> Void
     @State private var showingEditor = false
     @State private var showingScanner = false
+    @State private var scannerInitialMode: DrugTraceScanSheet.EntryMode = .scan
+    @State private var editingTraceRecord: LocalTraceRecord?
     @State private var showingCustomCurve = false
     @State private var showingPDFViewer = false
     @State private var showingPDFPicker = false
@@ -1864,7 +1866,7 @@ struct DrugDetailView: View {
                 detail("批准文号", drug.approvalNumber)
                 detail("生产厂商", drug.companyCN)
                 detail("持有人", drug.mahCN)
-                detail("商品条码", drug.drugCode)
+                detail("商品条码 / 追溯码前7位", drug.drugCode)
             }
             Section("余药库存与效期") {
                 let unit = currentLocalDrug.map { DrugBarcodeHelper.defaultUnit(for: $0) } ?? (drug.stockUnit ?? "份")
@@ -1899,46 +1901,69 @@ struct DrugDetailView: View {
                             Button("补货 +10") { adjustStock(by: 10) }.concenterSecondaryButton()
                         }
                         Button("-1") { adjustStock(by: -1) }.concenterSecondaryButton()
-                        Button { showingScanner = true } label: {
+                        Button {
+                            scannerInitialMode = .scan
+                            showingScanner = true
+                        } label: {
                             Label("扫码入库", systemImage: "barcode.viewfinder")
                         }
                         .concenterSecondaryButton()
                     }
                     .font(.caption)
+                    Button("添加批次（生产日期与保质期 / 散片）", systemImage: "calendar.badge.plus") {
+                        scannerInitialMode = .looseManual
+                        showingScanner = true
+                    }
+                    .font(.subheadline)
                 } else {
                     Text("未开启库存追踪；可直接扫商品码或手动入库，或在「编辑药品」中设置剩余数量与每盒装量。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("扫码 / 手动入库", systemImage: "barcode.viewfinder") {
+                    Button("扫码 / 手动入库（记录效期）", systemImage: "barcode.viewfinder") {
+                        scannerInitialMode = .scan
                         showingScanner = true
                     }
                 }
             }
             if !drugTraceRecords.isEmpty {
-                Section("入库批次记录（\(drugTraceRecords.count)）") {
-                    ForEach(drugTraceRecords.prefix(5), id: \.traceCode) { record in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(DrugBarcodeHelper.displayBarcode(from: record.traceCode))
-                                    .font(.system(.caption, design: .monospaced).weight(.medium))
-                                Spacer()
-                                Text("+\(DrugBarcodeHelper.formatQuantity(record.addedQuantity)) \(record.unit)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            }
-                            HStack(spacing: 8) {
-                                if let batch = record.batchNo, !batch.isEmpty { Text("批号 \(batch)") }
-                                if let exp = record.expireDate, !exp.isEmpty {
-                                    Text("效期 \(exp)")
-                                        .foregroundStyle(record.isExpired ? .red : (record.isExpiringSoon ? .orange : .secondary))
+                Section {
+                    ForEach(drugTraceRecords, id: \.traceCode) { record in
+                        Button {
+                            editingTraceRecord = record
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(DrugBarcodeHelper.displayBarcode(from: record.traceCode))
+                                        .font(.system(.caption, design: .monospaced).weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("+\(DrugBarcodeHelper.formatQuantity(record.addedQuantity)) \(record.unit)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                    Image(systemName: "pencil")
+                                        .font(.caption2)
+                                        .foregroundStyle(.teal)
                                 }
-                                Spacer()
-                                Text(record.scannedAt.formatted(date: .abbreviated, time: .omitted))
+                                HStack(spacing: 8) {
+                                    if let prod = record.produceDate, !prod.isEmpty { Text("生产 \(prod)") }
+                                    if let batch = record.batchNo, !batch.isEmpty { Text("批号 \(batch)") }
+                                    if let exp = record.expireDate, !exp.isEmpty {
+                                        Text("效期 \(exp)")
+                                            .foregroundStyle(record.isExpired ? .red : (record.isExpiringSoon ? .orange : .secondary))
+                                    }
+                                    Spacer()
+                                    Text(record.scannedAt.formatted(date: .abbreviated, time: .omitted))
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                             }
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                         }
+                        .buttonStyle(.plain)
                     }
+                } header: {
+                    Text("入库批次与效期（\(drugTraceRecords.count)）")
+                } footer: {
+                    Text("点击任意批次记录可修改生产日期、保质期、有效期、入库数量或补扫条码/追溯码。")
                 }
             }
             Section("药代动力学与说明书") {
@@ -1967,7 +1992,15 @@ struct DrugDetailView: View {
                 onChange()
             }
         }) {
-            DrugTraceScanSheet(preselectedDrug: currentLocalDrug)
+            DrugTraceScanSheet(preselectedDrug: currentLocalDrug, initialMode: scannerInitialMode)
+        }
+        .sheet(item: $editingTraceRecord) { record in
+            StockRecordEditorSheet(record: record) {
+                if let local = currentLocalDrug {
+                    drug = Drug(local: local)
+                    onChange()
+                }
+            }
         }
         .sheet(isPresented: $showingPDFViewer) {
             if let pdfURL = availablePDFURL {
@@ -2107,7 +2140,7 @@ struct DrugEditorView: View {
                     Label(drug.dosageForm ?? "其他剂型", systemImage: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal)
                     TextField("规格", text: optional(\.specification))
                     HStack {
-                        TextField("商品条码（如 69 码）", text: optional(\.drugCode))
+                        TextField("商品条码（69码）或追溯码前7位", text: optional(\.drugCode))
                             #if os(iOS)
                             .keyboardType(.numberPad)
                             #endif
@@ -2119,6 +2152,11 @@ struct DrugEditorView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                    }
+                    if let code = drug.drugCode, let prefix7 = DrugBarcodeHelper.tracePrefix7(code) {
+                        Label("已识别追溯码前 7 位（\(prefix7)），后续扫同款药追溯码将自动匹配。", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.indigo)
                     }
                     TextField("编码备注", text: optional(\.drugCodeRemark))
                 }
@@ -2156,6 +2194,10 @@ struct DrugEditorView: View {
     }
 
     private func save() async {
+        if let rawCode = drug.drugCode {
+            let canonical = DrugBarcodeHelper.canonicalDrugCode(rawCode)
+            drug.drugCode = canonical.isEmpty ? nil : canonical
+        }
         onSave(drug)
         dismiss()
     }

@@ -1037,6 +1037,7 @@ struct StockManagementView: View {
     @State private var scannerInitialMode: DrugTraceScanSheet.EntryMode = .scan
     @State private var scannerDrug: LocalDrug?
     @State private var editingStockDrug: LocalDrug?
+    @State private var editingRecord: LocalTraceRecord?
     @State private var editStockValue = ""
     @State private var editThresholdValue = ""
     @State private var editPackSizeValue = ""
@@ -1139,6 +1140,9 @@ struct StockManagementView: View {
         }
         .sheet(item: $editingStockDrug) { drug in
             stockEditorSheet(for: drug)
+        }
+        .sheet(item: $editingRecord) { record in
+            StockRecordEditorSheet(record: record)
         }
     }
 
@@ -1373,13 +1377,24 @@ struct StockManagementView: View {
                 }
                 Spacer()
                 Text(record.scannedAt.formatted(date: .abbreviated, time: .shortened))
+                Image(systemName: "pencil.circle")
+                    .foregroundStyle(.teal)
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
         }
         .padding(12)
         .concenterGlassCard(tint: record.isExpired ? .red : (record.isExpiringSoon ? .orange : .teal))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            editingRecord = record
+        }
         .contextMenu {
+            Button {
+                editingRecord = record
+            } label: {
+                Label("编辑批次与效期", systemImage: "pencil")
+            }
             Button(role: .destructive) {
                 record.deletedAt = .now
                 record.updatedAt = .now
@@ -1593,5 +1608,297 @@ struct ProductBarcodePickerSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Edit Existing Stock-In Batch Record Sheet (Barcode / Production Date / Shelf Life / Quantity)
+
+struct StockRecordEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var context
+    @Query private var allDrugs: [LocalDrug]
+
+    let record: LocalTraceRecord
+    var onSaved: (() -> Void)? = nil
+
+    @State private var quantityText = ""
+    @State private var unitText = ""
+    @State private var syncStockDelta = true
+
+    @State private var codeText = ""
+    @State private var syncCodeToDrug = true
+    @State private var showingScanner = false
+
+    @State private var trackExpiry = true
+    @State private var produceDatePicker: Date = Calendar.current.startOfDay(for: .now)
+    @State private var shelfLifeValueText = ""
+    @State private var shelfLifeUnit: ShelfLifeUnit = .months
+    @State private var produceDateText = ""
+    @State private var expireDateText = ""
+
+    @State private var batchNoText = ""
+    @State private var pkgSpecText = ""
+    @State private var factoryNameText = ""
+    @State private var approvalNoText = ""
+    @State private var error: String?
+
+    private var linkedDrug: LocalDrug? {
+        guard let id = record.drugID else { return nil }
+        return allDrugs.first(where: { $0.id == id && $0.deletedAt == nil })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("药品与入库数量") {
+                    LabeledContent("药品", value: record.drugName)
+                    HStack {
+                        Text("本次入库数量")
+                        Spacer()
+                        TextField("数量", text: $quantityText)
+                            .multilineTextAlignment(.trailing)
+                            #if os(iOS)
+                            .keyboardType(.decimalPad)
+                            #endif
+                    }
+                    HStack {
+                        Text("单位")
+                        Spacer()
+                        TextField("片 / 粒 / 袋", text: $unitText)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    if linkedDrug != nil {
+                        Toggle("同步调整药品当前库存差额", isOn: $syncStockDelta)
+                    }
+                }
+
+                Section {
+                    HStack {
+                        TextField("商品条码（69码）或追溯码前7位", text: $codeText)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
+                        Button {
+                            showingScanner = true
+                        } label: {
+                            Label("扫码", systemImage: "barcode.viewfinder")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    if let prefix7 = DrugBarcodeHelper.tracePrefix7(codeText) {
+                        Label("已识别追溯码前 7 位（\(prefix7)）", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.indigo)
+                    }
+                    if linkedDrug != nil {
+                        Toggle("同步更新药品的商品码 / 追溯码前缀", isOn: $syncCodeToDrug)
+                    }
+                } header: {
+                    Text("商品条码 / 追溯码")
+                } footer: {
+                    Text("支持补扫或修改商品条码（69码）；若药盒无商品码，扫描 20 位追溯码会自动提取前 7 位用于本地识别。")
+                }
+
+                Section {
+                    Toggle("记录生产日期与保质期（临期提醒）", isOn: $trackExpiry)
+                    if trackExpiry {
+                        DatePicker("生产日期", selection: $produceDatePicker, displayedComponents: .date)
+                            .onChange(of: produceDatePicker) { _, _ in
+                                produceDateText = DrugBarcodeHelper.formatISODate(produceDatePicker)
+                                recalculateExpiryIfShelfLifeSet()
+                            }
+                        HStack {
+                            Text("保质期")
+                            Spacer()
+                            TextField("如 24", text: $shelfLifeValueText)
+                                .multilineTextAlignment(.trailing)
+                                #if os(iOS)
+                                .keyboardType(.numberPad)
+                                #endif
+                                .frame(width: 64)
+                                .onChange(of: shelfLifeValueText) { _, _ in
+                                    recalculateExpiryIfShelfLifeSet()
+                                }
+                            Picker("单位", selection: $shelfLifeUnit) {
+                                ForEach(ShelfLifeUnit.allCases) { unit in
+                                    Text(unit.rawValue).tag(unit)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 150)
+                            .onChange(of: shelfLifeUnit) { _, _ in
+                                recalculateExpiryIfShelfLifeSet()
+                            }
+                        }
+                        HStack {
+                            Text("有效期至")
+                            Spacer()
+                            TextField("YYYY-MM-DD", text: $expireDateText)
+                                .multilineTextAlignment(.trailing)
+                                #if os(iOS)
+                                .keyboardType(.numbersAndPunctuation)
+                                #endif
+                        }
+                        if let daysLeft = DrugBarcodeHelper.daysUntilExpiry(expireDate: expireDateText) {
+                            HStack(spacing: 6) {
+                                Image(systemName: daysLeft < 0 ? "exclamationmark.octagon.fill" : (daysLeft <= 30 ? "clock.badge.exclamationmark" : "bell.badge.fill"))
+                                if daysLeft < 0 {
+                                    Text("已过期 \(abs(daysLeft)) 天")
+                                } else if daysLeft == 0 {
+                                    Text("今日到期")
+                                } else if daysLeft <= 30 {
+                                    Text("临期：剩余 \(daysLeft) 天")
+                                } else {
+                                    Text("剩余 \(daysLeft) 天（将在到期前 30 天、7 天及当天提醒）")
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(daysLeft < 0 ? .red : (daysLeft <= 30 ? .orange : .teal))
+                        }
+                    }
+                } header: {
+                    Text("生产日期与有效期")
+                }
+
+                Section("批次与厂商信息（选填）") {
+                    TextField("批号 / 散片备注", text: $batchNoText)
+                    TextField("包装规格（如 14片/盒）", text: $pkgSpecText)
+                    TextField("生产企业", text: $factoryNameText)
+                    TextField("国药准字 / 批准文号", text: $approvalNoText)
+                }
+
+                if let error {
+                    Section {
+                        Text(error).foregroundStyle(.red)
+                    }
+                }
+
+                Section {
+                    Button("删除此入库批次记录", role: .destructive) {
+                        record.deletedAt = .now
+                        record.updatedAt = .now
+                        try? context.save()
+                        Task { try? await ReminderService.refresh(context: context) }
+                        onSaved?()
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("编辑入库批次")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { saveChanges() }
+                }
+            }
+            .sheet(isPresented: $showingScanner) {
+                ProductBarcodePickerSheet { code in
+                    codeText = code
+                }
+            }
+            .onAppear {
+                loadInitialValues()
+            }
+        }
+    }
+
+    private func loadInitialValues() {
+        quantityText = DrugBarcodeHelper.formatQuantity(record.addedQuantity)
+        unitText = record.unit
+        let displayCode = DrugBarcodeHelper.displayBarcode(from: record.traceCode)
+        codeText = displayCode.hasPrefix("LOOSE-") ? (linkedDrug?.drugCode ?? "") : displayCode
+        batchNoText = record.batchNo ?? ""
+        pkgSpecText = record.pkgSpec
+        factoryNameText = record.factoryName ?? linkedDrug?.companyCN ?? ""
+        approvalNoText = record.approvalNumber ?? linkedDrug?.approvalNumber ?? ""
+
+        if let prod = record.produceDate, !prod.isEmpty {
+            produceDateText = prod
+            if let parsed = LocalSchedule.localDate(prod) {
+                produceDatePicker = parsed
+            }
+            trackExpiry = true
+        }
+        if let exp = record.expireDate, !exp.isEmpty {
+            expireDateText = exp
+            trackExpiry = true
+            // Infer shelf life in months if both produceDate and expireDate are set
+            if let prod = record.produceDate,
+               let start = LocalSchedule.localDate(prod),
+               let end = LocalSchedule.localDate(exp) {
+                let comps = Calendar.current.dateComponents([.month, .day], from: start, to: end)
+                if let months = comps.month, months > 0, abs(comps.day ?? 0) <= 3 {
+                    shelfLifeValueText = "\(months)"
+                    shelfLifeUnit = .months
+                }
+            }
+        } else if (record.produceDate ?? "").isEmpty {
+            trackExpiry = false
+        }
+    }
+
+    private func recalculateExpiryIfShelfLifeSet() {
+        guard let val = Int(shelfLifeValueText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              val > 0,
+              let computed = DrugBarcodeHelper.calculateExpiryDate(from: produceDatePicker, value: val, unit: shelfLifeUnit) else {
+            return
+        }
+        expireDateText = DrugBarcodeHelper.formatISODate(computed)
+    }
+
+    private func saveChanges() {
+        let cleanedQty = quantityText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let newQty = Double(cleanedQty), newQty.isFinite, newQty > 0 else {
+            error = "请输入大于 0 的有效入库数量。"
+            return
+        }
+
+        let delta = ((newQty - record.addedQuantity) * 100).rounded() / 100
+        record.addedQuantity = newQty
+        record.unit = unitText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? record.unit : unitText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trackExpiry {
+            record.produceDate = produceDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? DrugBarcodeHelper.formatISODate(produceDatePicker)
+            record.expireDate = expireDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        } else {
+            record.produceDate = nil
+            record.expireDate = nil
+        }
+
+        record.batchNo = batchNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        record.pkgSpec = pkgSpecText.trimmingCharacters(in: .whitespacesAndNewlines)
+        record.factoryName = factoryNameText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        record.approvalNumber = approvalNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        record.updatedAt = .now
+
+        if let drug = linkedDrug {
+            if syncStockDelta && abs(delta) > 0.0001 {
+                let current = (drug.remainingStock?.isFinite == true) ? (drug.remainingStock ?? 0) : 0
+                drug.remainingStock = max(0, ((current + delta) * 100).rounded() / 100)
+                drug.updatedAt = .now
+            }
+            let canonical = DrugBarcodeHelper.canonicalDrugCode(codeText)
+            if syncCodeToDrug && !canonical.isEmpty {
+                drug.drugCode = canonical
+                drug.updatedAt = .now
+            }
+        }
+
+        do {
+            try context.save()
+            Task { try? await ReminderService.refresh(context: context) }
+            onSaved?()
+            dismiss()
+        } catch {
+            self.error = "保存失败：\(error.localizedDescription)"
+        }
     }
 }
