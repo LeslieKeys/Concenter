@@ -51,7 +51,7 @@ import SwiftData
     }
 
     private static func makeContainer() -> Result<ModelContainer, Error> {
-        let schema = Schema([LocalDrug.self, LocalSchedule.self, LocalIntakeLog.self, LocalPreferences.self, LocalCaseRecord.self])
+        let schema = Schema([LocalDrug.self, LocalSchedule.self, LocalIntakeLog.self, LocalPreferences.self, LocalCaseRecord.self, LocalTraceRecord.self])
         let configuration = ModelConfiguration("ConcenterLocal", schema: schema)
         do {
             try FileManager.default.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)

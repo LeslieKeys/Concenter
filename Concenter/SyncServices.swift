@@ -18,7 +18,7 @@ struct SyncDrug: Codable {
     var id: Int; var name: String; var tradeName: String?; var approvalNumber: String?
     var companyCN: String?; var companyEN: String?; var mahCN: String?; var mahEN: String?
     var dosageForm: String?; var specification: String?; var drugCode: String?; var drugCodeRemark: String?
-    var halflifeHours: Double?; var tmaxHours: Double?; var pdfFilename: String?; var customCurveJSON: String? = nil; var remainingStock: Double? = nil; var lowStockThreshold: Double? = nil; var updatedAt: Date
+    var halflifeHours: Double?; var tmaxHours: Double?; var pdfFilename: String?; var customCurveJSON: String? = nil; var remainingStock: Double? = nil; var lowStockThreshold: Double? = nil; var packSize: Double? = nil; var stockUnit: String? = nil; var updatedAt: Date
     var deletedAt: Date? = nil
 }
 struct SyncSchedule: Codable {
@@ -36,6 +36,24 @@ struct SyncLog: Codable {
 struct SyncPreferences: Codable {
     var notificationsEnabled: Bool; var remindersSyncEnabled: Bool; var updatedAt: Date
 }
+struct SyncTraceRecord: Codable {
+    var traceCode: String
+    var drugID: Int?
+    var drugName: String
+    var specification: String
+    var pkgSpec: String
+    var addedQuantity: Double
+    var unit: String
+    var batchNo: String?
+    var produceDate: String?
+    var expireDate: String?
+    var factoryName: String?
+    var approvalNumber: String?
+    var source: String
+    var scannedAt: Date
+    var updatedAt: Date
+    var deletedAt: Date? = nil
+}
 struct SyncPackage: Codable {
     var formatVersion: Int
     var exportedAt: Date
@@ -44,6 +62,7 @@ struct SyncPackage: Codable {
     var logs: [SyncLog]
     var preferences: SyncPreferences
     var pdfs: [String: String]
+    var traceRecords: [SyncTraceRecord]? = nil
 }
 
 enum WebDAVReadMode: Sendable {
@@ -351,6 +370,7 @@ enum WebDAVSyncService {
         let drugs = try context.fetch(FetchDescriptor<LocalDrug>())
         let schedules = try context.fetch(FetchDescriptor<LocalSchedule>())
         let logs = try context.fetch(FetchDescriptor<LocalIntakeLog>())
+        let traceRecords = (try? context.fetch(FetchDescriptor<LocalTraceRecord>())) ?? []
         let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first ?? LocalPreferences()
         var localPDFPaths: [String: String] = [:]
         let syncDrugs = drugs.map { drug -> SyncDrug in
@@ -366,14 +386,23 @@ enum WebDAVSyncService {
                             companyCN: drug.companyCN, companyEN: drug.companyEN, mahCN: drug.mahCN, mahEN: drug.mahEN,
                             dosageForm: drug.dosageForm, specification: drug.specification, drugCode: drug.drugCode,
                             drugCodeRemark: drug.drugCodeRemark, halflifeHours: drug.halflifeHours,
-                             tmaxHours: drug.tmaxHours, pdfFilename: pdfFilename, customCurveJSON: drug.customCurveJSON, remainingStock: drug.remainingStock, lowStockThreshold: drug.lowStockThreshold, updatedAt: drug.updatedAt, deletedAt: drug.deletedAt)
+                             tmaxHours: drug.tmaxHours, pdfFilename: pdfFilename, customCurveJSON: drug.customCurveJSON, remainingStock: drug.remainingStock, lowStockThreshold: drug.lowStockThreshold, packSize: drug.packSize, stockUnit: drug.stockUnit, updatedAt: drug.updatedAt, deletedAt: drug.deletedAt)
+        }
+        let syncTraces = traceRecords.map {
+            SyncTraceRecord(
+                traceCode: $0.traceCode, drugID: $0.drugID, drugName: $0.drugName,
+                specification: $0.specification, pkgSpec: $0.pkgSpec, addedQuantity: $0.addedQuantity,
+                unit: $0.unit, batchNo: $0.batchNo, produceDate: $0.produceDate, expireDate: $0.expireDate,
+                factoryName: $0.factoryName, approvalNumber: $0.approvalNumber, source: $0.source,
+                scannedAt: $0.scannedAt, updatedAt: $0.updatedAt, deletedAt: $0.deletedAt
+            )
         }
         let package = SyncPackage(formatVersion: 2, exportedAt: .now, drugs: syncDrugs,
             schedules: schedules.map { SyncSchedule(id: $0.id, drugID: $0.drugID, drugName: $0.drugName, specification: $0.specification,
                 dosage: $0.dosage, reminderTime: $0.reminderTime, weekdays: $0.weekdays, icon: $0.icon,
                  isArchived: $0.isArchived, notificationEnabled: $0.notificationEnabled, startDate: $0.startDate, endDate: $0.endDate, updatedAt: $0.updatedAt, deletedAt: $0.deletedAt) },
             logs: logs.map { SyncLog(id: $0.id, scheduleID: $0.scheduleID, actualTime: $0.actualTime, status: $0.status, updatedAt: $0.updatedAt, drugID: $0.drugID, dosage: $0.dosage, snapshotInferred: $0.snapshotInferred) },
-            preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.effectiveNotificationsUpdatedAt), pdfs: [:])
+            preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.effectiveNotificationsUpdatedAt), pdfs: [:], traceRecords: syncTraces)
         return (package, localPDFPaths)
     }
 
@@ -430,7 +459,8 @@ enum WebDAVSyncService {
         }
         let referenced = Set(drugs.filter { $0.deletedAt == nil }.compactMap(\.pdfFilename))
         pdfs = pdfs.filter { referenced.contains($0.key) }
-        return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: drugs, schedules: schedules, logs: logs, preferences: preferences, pdfs: pdfs)
+        let traceRecords = newer(local.traceRecords ?? [], remote.traceRecords ?? [], id: { $0.traceCode }, date: \.updatedAt)
+        return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: drugs, schedules: schedules, logs: logs, preferences: preferences, pdfs: pdfs, traceRecords: traceRecords)
     }
 
     private static func apply(_ package: SyncPackage, context: ModelContext, base: URL, config: WebDAVConfig) async throws -> Int {
@@ -484,14 +514,16 @@ enum WebDAVSyncService {
             }
             let values = (name: item.name, trade: item.tradeName, approval: item.approvalNumber, company: item.companyCN,
                 companyEN: item.companyEN, mah: item.mahCN, mahEN: item.mahEN, form: item.dosageForm, specification: item.specification,
-                code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfStoredValue, customCurve: item.customCurveJSON, stock: item.remainingStock, lowStock: item.lowStockThreshold, date: item.updatedAt)
+                code: item.drugCode, remark: item.drugCodeRemark, half: item.halflifeHours, peak: item.tmaxHours, pdf: pdfStoredValue, customCurve: item.customCurveJSON, stock: item.remainingStock, lowStock: item.lowStockThreshold, packSize: item.packSize, stockUnit: item.stockUnit, date: item.updatedAt)
             if let drug = currentDrugs.first(where: { $0.id == item.id }) {
                 let previousPDFPath = InstructionPDFStore.resolvePath(drug.instructionPDFURL)
                 drug.name = values.name; drug.tradeName = values.trade; drug.approvalNumber = values.approval; drug.companyCN = values.company
                 drug.companyEN = values.companyEN; drug.mahCN = values.mah; drug.mahEN = values.mahEN; drug.dosageForm = values.form
                 drug.specification = values.specification; drug.drugCode = values.code; drug.drugCodeRemark = values.remark
                 drug.halflifeHours = values.half; drug.tmaxHours = values.peak; drug.instructionPDFURL = values.pdf; drug.customCurveJSON = values.customCurve
-                drug.remainingStock = values.stock; drug.lowStockThreshold = values.lowStock; drug.updatedAt = values.date
+                drug.remainingStock = values.stock; drug.lowStockThreshold = values.lowStock
+                drug.packSize = values.packSize; drug.stockUnit = values.stockUnit
+                drug.updatedAt = values.date
                 drug.deletedAt = nil
                 let newResolvedPath = InstructionPDFStore.resolvePath(values.pdf)
                 if let previousPDFPath, previousPDFPath != newResolvedPath { filesToDelete.append(previousPDFPath) }
@@ -499,7 +531,7 @@ enum WebDAVSyncService {
                 context.insert(LocalDrug(id: item.id, name: values.name, tradeName: values.trade, approvalNumber: values.approval,
                     companyCN: values.company, companyEN: values.companyEN, mahCN: values.mah, mahEN: values.mahEN, dosageForm: values.form,
                     specification: values.specification, drugCode: values.code, drugCodeRemark: values.remark, halflifeHours: values.half,
-                    tmaxHours: values.peak, instructionPDFURL: values.pdf, customCurveJSON: values.customCurve, remainingStock: values.stock, lowStockThreshold: values.lowStock, updatedAt: values.date))
+                    tmaxHours: values.peak, instructionPDFURL: values.pdf, customCurveJSON: values.customCurve, remainingStock: values.stock, lowStockThreshold: values.lowStock, packSize: values.packSize, stockUnit: values.stockUnit, updatedAt: values.date))
             }
         }
         let currentSchedules = try context.fetch(FetchDescriptor<LocalSchedule>())
@@ -535,6 +567,39 @@ enum WebDAVSyncService {
                 log.dosage = dosage; log.drugID = item.drugID; log.snapshotInferred = item.snapshotInferred
             }
             if let schedule = mergedSchedules.first(where: { $0.id == log.scheduleID }) { log.capture(schedule, inferred: true) }
+        }
+        if let incomingTraces = package.traceRecords {
+            let currentTraces = (try? context.fetch(FetchDescriptor<LocalTraceRecord>())) ?? []
+            for item in incomingTraces {
+                if let existing = currentTraces.first(where: { $0.traceCode == item.traceCode }) {
+                    if existing.updatedAt >= item.updatedAt { continue }
+                    existing.drugID = item.drugID
+                    existing.drugName = item.drugName
+                    existing.specification = item.specification
+                    existing.pkgSpec = item.pkgSpec
+                    existing.addedQuantity = item.addedQuantity
+                    existing.unit = item.unit
+                    existing.batchNo = item.batchNo
+                    existing.produceDate = item.produceDate
+                    existing.expireDate = item.expireDate
+                    existing.factoryName = item.factoryName
+                    existing.approvalNumber = item.approvalNumber
+                    existing.source = item.source
+                    existing.scannedAt = item.scannedAt
+                    existing.updatedAt = item.updatedAt
+                    existing.deletedAt = item.deletedAt
+                } else {
+                    let record = LocalTraceRecord(
+                        traceCode: item.traceCode, drugID: item.drugID, drugName: item.drugName,
+                        specification: item.specification, pkgSpec: item.pkgSpec, addedQuantity: item.addedQuantity,
+                        unit: item.unit, batchNo: item.batchNo, produceDate: item.produceDate, expireDate: item.expireDate,
+                        factoryName: item.factoryName, approvalNumber: item.approvalNumber, source: item.source,
+                        scannedAt: item.scannedAt, updatedAt: item.updatedAt
+                    )
+                    record.deletedAt = item.deletedAt
+                    context.insert(record)
+                }
+            }
         }
         let preferences = try context.fetch(FetchDescriptor<LocalPreferences>()).first
         if let preferences, preferences.effectiveNotificationsUpdatedAt < package.preferences.updatedAt {
@@ -595,6 +660,7 @@ enum WebDAVSyncService {
                 drug.halflifeHours = item.halflifeHours; drug.tmaxHours = item.tmaxHours
                 drug.instructionPDFURL = pdfStoredValue; drug.customCurveJSON = item.customCurveJSON
                 drug.remainingStock = item.remainingStock; drug.lowStockThreshold = item.lowStockThreshold
+                drug.packSize = item.packSize; drug.stockUnit = item.stockUnit
                 drug.updatedAt = item.updatedAt; drug.deletedAt = item.deletedAt
             } else {
                 let drug = LocalDrug(
@@ -603,7 +669,8 @@ enum WebDAVSyncService {
                     dosageForm: item.dosageForm, specification: item.specification, drugCode: item.drugCode,
                     drugCodeRemark: item.drugCodeRemark, halflifeHours: item.halflifeHours, tmaxHours: item.tmaxHours,
                     instructionPDFURL: pdfStoredValue, customCurveJSON: item.customCurveJSON,
-                    remainingStock: item.remainingStock, lowStockThreshold: item.lowStockThreshold, updatedAt: item.updatedAt
+                    remainingStock: item.remainingStock, lowStockThreshold: item.lowStockThreshold,
+                    packSize: item.packSize, stockUnit: item.stockUnit, updatedAt: item.updatedAt
                 )
                 drug.deletedAt = item.deletedAt
                 context.insert(drug)
@@ -661,6 +728,35 @@ enum WebDAVSyncService {
             log.snapshotInferred = item.snapshotInferred
             if log.dosage == nil, let schedule = schedulesByID[log.scheduleID] {
                 log.capture(schedule, inferred: true)
+            }
+        }
+
+        let currentTraces = (try? context.fetch(FetchDescriptor<LocalTraceRecord>())) ?? []
+        let incomingTraces = package.traceRecords ?? []
+        let remoteTraceCodes = Set(incomingTraces.map(\.traceCode))
+        for existing in currentTraces where !remoteTraceCodes.contains(existing.traceCode) {
+            context.delete(existing)
+        }
+        for item in incomingTraces {
+            if let existing = currentTraces.first(where: { $0.traceCode == item.traceCode }) {
+                existing.drugID = item.drugID; existing.drugName = item.drugName
+                existing.specification = item.specification; existing.pkgSpec = item.pkgSpec
+                existing.addedQuantity = item.addedQuantity; existing.unit = item.unit
+                existing.batchNo = item.batchNo; existing.produceDate = item.produceDate
+                existing.expireDate = item.expireDate; existing.factoryName = item.factoryName
+                existing.approvalNumber = item.approvalNumber; existing.source = item.source
+                existing.scannedAt = item.scannedAt; existing.updatedAt = item.updatedAt
+                existing.deletedAt = item.deletedAt
+            } else {
+                let record = LocalTraceRecord(
+                    traceCode: item.traceCode, drugID: item.drugID, drugName: item.drugName,
+                    specification: item.specification, pkgSpec: item.pkgSpec, addedQuantity: item.addedQuantity,
+                    unit: item.unit, batchNo: item.batchNo, produceDate: item.produceDate, expireDate: item.expireDate,
+                    factoryName: item.factoryName, approvalNumber: item.approvalNumber, source: item.source,
+                    scannedAt: item.scannedAt, updatedAt: item.updatedAt
+                )
+                record.deletedAt = item.deletedAt
+                context.insert(record)
             }
         }
 

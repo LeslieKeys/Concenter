@@ -20,6 +20,8 @@ import SwiftData
     var customCurveJSON: String? = nil
     var remainingStock: Double? = nil
     var lowStockThreshold: Double? = nil
+    var packSize: Double? = nil
+    var stockUnit: String? = nil
     var updatedAt: Date
     var deletedAt: Date? = nil
 
@@ -28,13 +30,14 @@ import SwiftData
          dosageForm: String? = nil, specification: String? = nil, drugCode: String? = nil, drugCodeRemark: String? = nil,
          halflifeHours: Double? = nil, tmaxHours: Double? = nil, instructionPDFURL: String? = nil,
          customCurveJSON: String? = nil, remainingStock: Double? = nil, lowStockThreshold: Double? = nil,
-         updatedAt: Date = .now) {
+         packSize: Double? = nil, stockUnit: String? = nil, updatedAt: Date = .now) {
         self.id = id; self.name = name; self.tradeName = tradeName; self.approvalNumber = approvalNumber
         self.companyCN = companyCN; self.companyEN = companyEN; self.mahCN = mahCN; self.mahEN = mahEN
         self.dosageForm = dosageForm; self.specification = specification; self.drugCode = drugCode
         self.drugCodeRemark = drugCodeRemark; self.halflifeHours = halflifeHours; self.tmaxHours = tmaxHours
         self.instructionPDFURL = instructionPDFURL; self.customCurveJSON = customCurveJSON
         self.remainingStock = remainingStock; self.lowStockThreshold = lowStockThreshold
+        self.packSize = packSize; self.stockUnit = stockUnit
         self.updatedAt = updatedAt
     }
 
@@ -182,6 +185,63 @@ import SwiftData
     }
 }
 
+@Model final class LocalTraceRecord {
+    @Attribute(.unique) var traceCode: String
+    var drugID: Int?
+    var drugName: String
+    var specification: String
+    var pkgSpec: String
+    var addedQuantity: Double
+    var unit: String
+    var batchNo: String?
+    var produceDate: String?
+    var expireDate: String?
+    var factoryName: String?
+    var approvalNumber: String?
+    var source: String
+    var scannedAt: Date
+    var updatedAt: Date
+    var deletedAt: Date? = nil
+
+    init(traceCode: String, drugID: Int? = nil, drugName: String, specification: String = "",
+         pkgSpec: String = "", addedQuantity: Double, unit: String = "",
+         batchNo: String? = nil, produceDate: String? = nil, expireDate: String? = nil,
+         factoryName: String? = nil, approvalNumber: String? = nil,
+         source: String = "local", scannedAt: Date = .now, updatedAt: Date = .now) {
+        self.traceCode = traceCode
+        self.drugID = drugID
+        self.drugName = drugName
+        self.specification = specification
+        self.pkgSpec = pkgSpec
+        self.addedQuantity = addedQuantity
+        self.unit = unit
+        self.batchNo = batchNo
+        self.produceDate = produceDate
+        self.expireDate = expireDate
+        self.factoryName = factoryName
+        self.approvalNumber = approvalNumber
+        self.source = source
+        self.scannedAt = scannedAt
+        self.updatedAt = updatedAt
+    }
+
+    var expiryDateValue: Date? {
+        guard let expireDate, !expireDate.isEmpty else { return nil }
+        return LocalSchedule.localDate(expireDate)
+    }
+
+    var isExpired: Bool {
+        guard let exp = expiryDateValue else { return false }
+        return exp < Calendar.current.startOfDay(for: .now)
+    }
+
+    var isExpiringSoon: Bool {
+        guard let exp = expiryDateValue, !isExpired else { return false }
+        let threshold = Calendar.current.date(byAdding: .day, value: 30, to: Calendar.current.startOfDay(for: .now)) ?? .now
+        return exp <= threshold
+    }
+}
+
 enum DosageFormIcon {
     static func symbol(_ form: String?) -> String {
         let value = (form ?? "").lowercased()
@@ -215,6 +275,8 @@ enum DosageFormIcon {
     var customCurveJSON: String?
     var remainingStock: Double?
     var lowStockThreshold: Double?
+    var packSize: Double?
+    var stockUnit: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, specification
@@ -233,6 +295,8 @@ enum DosageFormIcon {
         case customCurveJSON = "custom_curve_json"
         case remainingStock = "remaining_stock"
         case lowStockThreshold = "low_stock_threshold"
+        case packSize = "pack_size"
+        case stockUnit = "stock_unit"
     }
 
     var displayName: String { [name, tradeName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
@@ -251,18 +315,21 @@ enum DosageFormIcon {
         drugCodeRemark = local.drugCodeRemark; halflifeHours = local.halflifeHours; tmaxHours = local.tmaxHours
         instructionPDFURL = local.instructionPDFURL; customCurveJSON = local.customCurveJSON
         remainingStock = local.remainingStock; lowStockThreshold = local.lowStockThreshold
+        packSize = local.packSize; stockUnit = local.stockUnit
     }
 
     init(id: Int, name: String, tradeName: String? = nil, approvalNumber: String? = nil,
          companyCN: String? = nil, dosageForm: String? = nil, specification: String? = nil,
          halflifeHours: Double? = nil, tmaxHours: Double? = nil, customCurveJSON: String? = nil,
-         remainingStock: Double? = nil, lowStockThreshold: Double? = nil) {
+         remainingStock: Double? = nil, lowStockThreshold: Double? = nil,
+         packSize: Double? = nil, stockUnit: String? = nil) {
         self.id = id; self.name = name; self.tradeName = tradeName; self.approvalNumber = approvalNumber
         self.companyCN = companyCN; self.dosageForm = dosageForm; self.specification = specification
         self.halflifeHours = halflifeHours; self.tmaxHours = tmaxHours
         self.companyEN = nil; self.mahCN = nil; self.mahEN = nil; self.drugCode = nil
         self.drugCodeRemark = nil; self.instructionPDFURL = nil; self.customCurveJSON = customCurveJSON
         self.remainingStock = remainingStock; self.lowStockThreshold = lowStockThreshold
+        self.packSize = packSize; self.stockUnit = stockUnit
     }
 }
 

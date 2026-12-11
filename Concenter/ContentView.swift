@@ -183,6 +183,7 @@ struct CalendarView: View {
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     @State private var selectedDate = Calendar.current.startOfDay(for: .now)
     @State private var showingAdd = false
+    @State private var showingScanner = false
     @State private var editingSchedule: LocalSchedule?
     @State private var singleDayRequest: SingleDayMedicationRequest?
     @State private var deleteSingleDayTarget: LocalSchedule?
@@ -242,7 +243,22 @@ struct CalendarView: View {
             if !lowStockDrugs.isEmpty {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("余药预警")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            NavigationLink {
+                                StockManagementView()
+                            } label: {
+                                Label("库存与溯源", systemImage: "shippingbox.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.orange)
+                            }
+                            .fixedSize()
+                        }
                         ForEach(lowStockDrugs, id: \.id) { drug in
+                            let unit = DrugTraceHelper.defaultUnit(for: drug)
                             HStack(spacing: 10) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
@@ -251,7 +267,7 @@ struct CalendarView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("余药不足 · \(drug.displayName)")
                                         .font(.subheadline.weight(.semibold))
-                                    Text("当前剩余 \((drug.remainingStock ?? 0).formatted(.number.precision(.fractionLength(0...1))))，请及时复诊或补药")
+                                    Text("当前剩余 \(DrugTraceHelper.formatQuantity(drug.remainingStock ?? 0)) \(unit)，请及时复诊或扫码补货")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -400,6 +416,12 @@ struct CalendarView: View {
                         selectedDate = Calendar.current.startOfDay(for: .now)
                     }
                 }
+                Button {
+                    showingScanner = true
+                } label: {
+                    Label("扫码入库", systemImage: "barcode.viewfinder")
+                }
+                .help("扫描药品追溯码自动入库与溯源")
                 Menu {
                     Button("添加长期提醒", systemImage: "bell.badge.plus") {
                         showingAdd = true
@@ -420,6 +442,9 @@ struct CalendarView: View {
                 }
                 .help("添加提醒或当日用药")
             }
+        }
+        .sheet(isPresented: $showingScanner) {
+            DrugTraceScanSheet()
         }
         .sheet(isPresented: $showingAdd) {
             ScheduleEditorView { warning in
@@ -1067,6 +1092,7 @@ struct CommonMedicationsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalSchedule.reminderTime) private var schedules: [LocalSchedule]
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
+    @Query(sort: \LocalTraceRecord.scannedAt, order: .reverse) private var localTraces: [LocalTraceRecord]
     @State private var showingAdd = false
     @State private var editingSchedule: LocalSchedule?
     @State private var permissionWarning: String?
@@ -1076,31 +1102,58 @@ struct CommonMedicationsView: View {
     private var active: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && !$0.isArchived && !$0.isSingleDay } }
     private var archived: [LocalSchedule] { schedules.filter { $0.deletedAt == nil && $0.isArchived && !$0.isSingleDay } }
     private var activeDrugCount: Int { localDrugs.filter { $0.deletedAt == nil }.count }
+    private var activeTraceCount: Int { localTraces.filter { $0.deletedAt == nil }.count }
+    private var lowStockCount: Int { localDrugs.filter { $0.deletedAt == nil && $0.isLowStock }.count }
 
     var body: some View {
         List {
             Section {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     NavigationLink {
                         DrugLibraryView()
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             Image(systemName: "books.vertical.fill")
-                                .font(.title3)
+                                .font(.headline)
                                 .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .frame(width: 32, height: 32)
+                                .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             Text("药品库")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.footnote.weight(.semibold))
                                 .foregroundStyle(.primary)
-                            Text("\(activeDrugCount) 种药品与说明书")
+                                .lineLimit(1)
+                            Text("\(activeDrugCount) 种药品")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
+                        .padding(10)
                         .concenterGlassCard(tint: .teal)
+                    }
+                    .buttonStyle(.plain)
+
+                    NavigationLink {
+                        StockManagementView()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: "shippingbox.fill")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background((lowStockCount > 0 ? Color.orange : Color.indigo).gradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            Text("库存溯源")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(lowStockCount > 0 ? "\(lowStockCount) 项预警" : "\(activeTraceCount) 盒记录")
+                                .font(.caption2)
+                                .foregroundStyle(lowStockCount > 0 ? .orange : .secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .concenterGlassCard(tint: lowStockCount > 0 ? .orange : .indigo)
                     }
                     .buttonStyle(.plain)
 
@@ -1109,20 +1162,21 @@ struct CommonMedicationsView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             Image(systemName: "checkmark.seal.fill")
-                                .font(.title3)
+                                .font(.headline)
                                 .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(.green.gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            Text("服药依从性")
-                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 32, height: 32)
+                                .background(.green.gradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            Text("依从性")
+                                .font(.footnote.weight(.semibold))
                                 .foregroundStyle(.primary)
-                            Text("打卡历史与统计")
+                                .lineLimit(1)
+                            Text("打卡统计")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
+                        .padding(10)
                         .concenterGlassCard(tint: .green)
                     }
                     .buttonStyle(.plain)
@@ -1707,9 +1761,13 @@ struct DrugLibraryView: View {
 struct DrugDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalTraceRecord.scannedAt, order: .reverse) private var allTraceRecords: [LocalTraceRecord]
+    @Query(sort: \LocalSchedule.reminderTime) private var allSchedules: [LocalSchedule]
+    @Query private var allLocalDrugs: [LocalDrug]
     @State var drug: Drug
     var onChange: () -> Void
     @State private var showingEditor = false
+    @State private var showingScanner = false
     @State private var showingCustomCurve = false
     @State private var showingPDFViewer = false
     @State private var showingPDFPicker = false
@@ -1719,6 +1777,14 @@ struct DrugDetailView: View {
 
     private var availablePDFURL: URL? {
         InstructionPDFStore.resolveURL(drug.instructionPDFURL)
+    }
+
+    private var currentLocalDrug: LocalDrug? {
+        allLocalDrugs.first(where: { $0.id == drug.id && $0.deletedAt == nil })
+    }
+
+    private var drugTraceRecords: [LocalTraceRecord] {
+        allTraceRecords.filter { $0.deletedAt == nil && $0.drugID == drug.id }
     }
 
     var body: some View {
@@ -1733,34 +1799,79 @@ struct DrugDetailView: View {
                 detail("持有人", drug.mahCN)
                 detail("溯源编码", drug.drugCode)
             }
-            Section("余药库存") {
+            Section("余药库存与溯源") {
+                let unit = currentLocalDrug.map { DrugTraceHelper.defaultUnit(for: $0) } ?? (drug.stockUnit ?? "份")
                 if let stock = drug.remainingStock {
                     LabeledContent("当前剩余") {
                         HStack(spacing: 6) {
-                            Text(stock.formatted(.number.precision(.fractionLength(0...2))))
+                            Text("\(DrugTraceHelper.formatQuantity(stock)) \(unit)")
                                 .fontWeight(.semibold)
                                 .foregroundStyle(drug.isLowStock ? .orange : .primary)
                             if drug.isLowStock {
                                 Text("余药不足")
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.orange.opacity(0.16), in: Capsule())
-                                    .foregroundStyle(.orange)
+                                    .concenterTag(color: .orange)
                             }
                         }
                     }
-                    LabeledContent("低库存预警", value: "\((drug.lowStockThreshold ?? 5).formatted(.number.precision(.fractionLength(0...1))))")
+                    if let local = currentLocalDrug,
+                       let daysLeft = DrugTraceHelper.estimatedDaysRemaining(for: local, schedules: allSchedules) {
+                        LabeledContent("预计可用") {
+                            Text("约 \(Int(daysLeft.rounded(.down))) 天")
+                                .fontWeight(.medium)
+                                .foregroundStyle(daysLeft <= 7 ? .orange : .green)
+                        }
+                    }
+                    if let pack = drug.packSize, pack > 0 {
+                        LabeledContent("每盒/瓶装量", value: "\(DrugTraceHelper.formatQuantity(pack)) \(unit)")
+                    }
+                    LabeledContent("低库存预警", value: "\(DrugTraceHelper.formatQuantity(drug.lowStockThreshold ?? 5)) \(unit)")
                     HStack(spacing: 10) {
-                        Button("补货 +10") { adjustStock(by: 10) }.concenterSecondaryButton()
-                        Button("补货 +30") { adjustStock(by: 30) }.concenterSecondaryButton()
+                        if let pack = drug.packSize, pack > 0 {
+                            Button("+1盒(\(DrugTraceHelper.formatQuantity(pack)))") { adjustStock(by: pack) }.concenterSecondaryButton()
+                        } else {
+                            Button("补货 +10") { adjustStock(by: 10) }.concenterSecondaryButton()
+                        }
                         Button("-1") { adjustStock(by: -1) }.concenterSecondaryButton()
+                        Button { showingScanner = true } label: {
+                            Label("扫码入库", systemImage: "barcode.viewfinder")
+                        }
+                        .concenterSecondaryButton()
                     }
                     .font(.caption)
                 } else {
-                    Text("未开启库存追踪；可在「编辑药品」中设置剩余数量与预警阈值。")
+                    Text("未开启库存追踪；可直接扫码入库或在「编辑药品」中设置剩余数量与每盒装量。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Button("扫码入库并开启追踪", systemImage: "barcode.viewfinder") {
+                        showingScanner = true
+                    }
+                }
+            }
+            if !drugTraceRecords.isEmpty {
+                Section("追溯码入库记录（\(drugTraceRecords.count)）") {
+                    ForEach(drugTraceRecords.prefix(5), id: \.traceCode) { record in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(record.traceCode)
+                                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                                Spacer()
+                                Text("+\(DrugTraceHelper.formatQuantity(record.addedQuantity)) \(record.unit)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            }
+                            HStack(spacing: 8) {
+                                if let batch = record.batchNo, !batch.isEmpty { Text("批号 \(batch)") }
+                                if let exp = record.expireDate, !exp.isEmpty {
+                                    Text("效期 \(exp)")
+                                        .foregroundStyle(record.isExpired ? .red : (record.isExpiringSoon ? .orange : .secondary))
+                                }
+                                Spacer()
+                                Text(record.scannedAt.formatted(date: .abbreviated, time: .omitted))
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             Section("药代动力学与说明书") {
@@ -1783,6 +1894,14 @@ struct DrugDetailView: View {
         }
         .nativeGroupedListStyle()
         .navigationTitle("药品详情")
+        .sheet(isPresented: $showingScanner, onDismiss: {
+            if let local = currentLocalDrug {
+                drug = Drug(local: local)
+                onChange()
+            }
+        }) {
+            DrugTraceScanSheet(preselectedDrug: currentLocalDrug)
+        }
         .sheet(isPresented: $showingPDFViewer) {
             if let pdfURL = availablePDFURL {
                 InstructionPDFViewer(title: "\(drug.displayName) 说明书", fileURL: pdfURL)
@@ -1807,6 +1926,7 @@ struct DrugDetailView: View {
                     local.drugCode = updated.drugCode; local.drugCodeRemark = updated.drugCodeRemark
                     local.halflifeHours = updated.halflifeHours; local.tmaxHours = updated.tmaxHours
                     local.remainingStock = updated.remainingStock; local.lowStockThreshold = updated.lowStockThreshold
+                    local.packSize = updated.packSize; local.stockUnit = updated.stockUnit
                     local.updatedAt = .now
                     try modelContext.save(); onChange()
                 } catch { modelContext.rollback(); self.error = error.localizedDescription }
@@ -1928,10 +2048,12 @@ struct DrugEditorView: View {
                 Section {
                     TextField("剩余库存（如 30）", value: $drug.remainingStock, format: .number)
                     TextField("低库存预警阈值（默认 5）", value: $drug.lowStockThreshold, format: .number)
+                    TextField("每盒/每瓶装量（如 14 或 30）", value: $drug.packSize, format: .number)
+                    TextField("库存单位（片 / 粒 / 袋 / ml）", text: optional(\.stockUnit))
                 } header: {
                     Text("余药库存（可选）")
                 } footer: {
-                    Text("填写剩余库存后，每次服药打卡会自动扣减；低于预警阈值时会在日历和常用药页提醒补药。")
+                    Text("填写剩余库存后，每次服药打卡会自动扣减，扫码入库会按每盒装量自动累加；低于预警阈值时会在首页和用药页提醒补药。")
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
@@ -2202,6 +2324,8 @@ struct AddDrugView: View {
     @State private var tmax = ""
     @State private var remainingStock = ""
     @State private var lowStockThreshold = ""
+    @State private var packSize = ""
+    @State private var stockUnit = ""
     @State private var error: String?
 
     var body: some View {
@@ -2219,6 +2343,8 @@ struct AddDrugView: View {
                     TextField("达峰时间（小时）", text: $tmax)
                     TextField("剩余库存（如 30）", text: $remainingStock)
                     TextField("低库存预警阈值（默认 5）", text: $lowStockThreshold)
+                    TextField("每盒/每瓶装量（如 14 或 30）", text: $packSize)
+                    TextField("库存单位（片 / 粒 / 袋 / ml）", text: $stockUnit)
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }.navigationTitle("添加药品").toolbar {
@@ -2237,7 +2363,9 @@ struct AddDrugView: View {
             halflifeHours: Double(halflife),
             tmaxHours: Double(tmax),
             remainingStock: Double(remainingStock),
-            lowStockThreshold: Double(lowStockThreshold)
+            lowStockThreshold: Double(lowStockThreshold),
+            packSize: Double(packSize),
+            stockUnit: stockUnit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : stockUnit.trimmingCharacters(in: .whitespacesAndNewlines)
         )
         modelContext.insert(drug)
         do { try modelContext.save(); onSave(drug); dismiss() } catch { self.error = error.localizedDescription }
@@ -2600,6 +2728,11 @@ struct SyncSettingsView: View {
     @State private var deepSeekKey = ""
     @State private var aiStatus: String?
     @State private var isTestingAI = false
+    @State private var aliHealthAppKey = ""
+    @State private var aliHealthAppSecret = ""
+    @State private var aliHealthRefEntID = ""
+    @State private var aliHealthMethod = AliHealthTraceConfig.defaultMethod
+    @State private var aliHealthStatus: String?
     @State private var didLoadPreferences = false
 
     private var preference: LocalPreferences? { preferences.first }
@@ -2727,6 +2860,43 @@ struct SyncSettingsView: View {
                 }.disabled(isTestingAI || deepSeekKey.isEmpty)
                 if let aiStatus { Text(aiStatus).font(.caption).foregroundStyle(.secondary) }
             }
+            Section("药品追溯码 API（阿里健康码上放心）") {
+                TextField("App Key", text: $aliHealthAppKey)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    #endif
+                SecureField("App Secret（保存在钥匙串）", text: $aliHealthAppSecret)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    #endif
+                TextField("企业标识 ref_ent_id", text: $aliHealthRefEntID)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    #endif
+                TextField("接口 Method", text: $aliHealthMethod)
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    #endif
+                Text("对接阿里健康码上放心开放平台（apiId=48561），扫码时可自动查询药品名称、装量、批号与有效期。未配置时仍可完全离线使用本地 7 位追溯前缀自动匹配与入库。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("保存追溯码 API 配置") {
+                    do {
+                        let config = AliHealthTraceConfig(
+                            appKey: aliHealthAppKey,
+                            appSecret: aliHealthAppSecret,
+                            refEntID: aliHealthRefEntID,
+                            method: aliHealthMethod,
+                            gateway: AliHealthTraceConfig.defaultGateway
+                        )
+                        try config.save()
+                        aliHealthStatus = config.isConfigured ? "已保存阿里健康追溯码 API 配置" : "已保存（参数未填全，扫码将使用本地匹配）"
+                        error = nil
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                }
+                if let aliHealthStatus { Text(aliHealthStatus).font(.caption).foregroundStyle(.secondary) }
+            }
             if let error { Text(error).foregroundStyle(.red) }
         }
         .nativeGroupedListStyle()
@@ -2749,6 +2919,11 @@ struct SyncSettingsView: View {
             webDAVAutoSyncTime = WebDAVAutoSyncSchedule.date(from: preferences.first?.webDAVAutoSyncTime ?? WebDAVAutoSyncSchedule.defaultTime)
             webDAVPassword = CredentialVault.load(account: credentialAccount)
             deepSeekKey = CredentialVault.load(account: "deepseek-api-key")
+            let aliConfig = AliHealthTraceConfig.load()
+            aliHealthAppKey = aliConfig.appKey
+            aliHealthAppSecret = aliConfig.appSecret
+            aliHealthRefEntID = aliConfig.refEntID
+            aliHealthMethod = aliConfig.effectiveMethod
             syncCoordinator.configureSchedule(context: modelContext)
             didLoadPreferences = true
         }
@@ -3706,7 +3881,7 @@ extension Color {
     init(uiColorOrNS color: PlatformColor) { self.init(platformColor: color) }
 }
 
-private extension View {
+extension View {
     @ViewBuilder func nativeGroupedListStyle() -> some View {
         #if os(iOS)
         self.listStyle(.insetGrouped)
