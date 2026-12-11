@@ -129,7 +129,7 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
                 metadataOutput.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
 
                 let desiredTypes: [AVMetadataObject.ObjectType] = [
-                    .ean13, .ean8, .upce, .code128, .code39, .qr
+                    .ean13, .ean8, .upce, .code128, .code39, .qr, .dataMatrix
                 ]
                 metadataOutput.metadataObjectTypes = desiredTypes.filter {
                     metadataOutput.availableMetadataObjectTypes.contains($0)
@@ -212,6 +212,8 @@ struct DrugTraceScanSheet: View {
     // Stock-in form fields
     @State private var createNewDrug = false
     @State private var selectedDrugID: Int?
+    @State private var drugSearchText = ""
+    @State private var isChoosingDrug = false
     @State private var newDrugName = ""
     @State private var newDrugSpec = ""
     @State private var newDrugForm = ""
@@ -239,6 +241,18 @@ struct DrugTraceScanSheet: View {
     private var selectedDrug: LocalDrug? {
         guard let selectedDrugID else { return nil }
         return activeDrugs.first { $0.id == selectedDrugID }
+    }
+
+    private var searchedDrugs: [LocalDrug] {
+        let q = drugSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return Array(activeDrugs.prefix(8)) }
+        return activeDrugs.filter { drug in
+            drug.name.localizedCaseInsensitiveContains(q) ||
+            (drug.tradeName?.localizedCaseInsensitiveContains(q) ?? false) ||
+            (drug.specification?.localizedCaseInsensitiveContains(q) ?? false) ||
+            (drug.drugCode?.localizedCaseInsensitiveContains(q) ?? false) ||
+            (drug.approvalNumber?.localizedCaseInsensitiveContains(q) ?? false)
+        }
     }
 
     var body: some View {
@@ -362,7 +376,7 @@ struct DrugTraceScanSheet: View {
 
                         VStack {
                             HStack {
-                                Label(isScanning ? "对准药盒上的商品条码（69码）" : "已识别商品条码", systemImage: "barcode.viewfinder")
+                                Label(isScanning ? "对准商品条码（69码）或20位追溯码" : "已识别条码", systemImage: "barcode.viewfinder")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 10)
@@ -422,7 +436,7 @@ struct DrugTraceScanSheet: View {
                     .concenterTag(color: .teal)
             }
             HStack(spacing: 10) {
-                TextField("输入 69 开头商品条码（EAN-13）", text: $manualBarcode)
+                TextField("输入商品条码（69码）或20位追溯码", text: $manualBarcode)
                     #if os(iOS)
                     .keyboardType(.numberPad)
                     #endif
@@ -449,7 +463,7 @@ struct DrugTraceScanSheet: View {
             if entryMode == .scan {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("商品条码")
+                        Text(DrugBarcodeHelper.isChina20DigitTraceCode(scannedBarcode) ? "药品追溯码（自动取前7位匹配）" : "商品条码")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Text(scannedBarcode)
@@ -457,9 +471,18 @@ struct DrugTraceScanSheet: View {
                             .textSelection(.enabled)
                     }
                     Spacer()
-                    if DrugBarcodeHelper.isRetailProductBarcode(scannedBarcode) {
+                    switch DrugBarcodeHelper.classify(scannedBarcode) {
+                    case .productBarcode:
                         Text("商品条码")
                             .concenterTag(color: .teal)
+                    case .traceCode20(let prefix7):
+                        Text("追溯码前7位 \(prefix7)")
+                            .concenterTag(color: .indigo)
+                    case .tracePrefix7:
+                        Text("追溯码前7位")
+                            .concenterTag(color: .indigo)
+                    case .other:
+                        EmptyView()
                     }
                 }
                 if let matchStatus {
@@ -514,33 +537,120 @@ struct DrugTraceScanSheet: View {
                         }
                     }
                 } else {
-                    HStack {
-                        Text("选择药品")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Picker("选择药品", selection: $selectedDrugID) {
-                            Text("请选择药品").tag(Int?.none)
-                            ForEach(activeDrugs) { drug in
-                                Text(drug.displayName).tag(Int?.some(drug.id))
+                    if let drug = selectedDrug, !isChoosingDrug {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Image(systemName: DosageFormIcon.symbol(drug.dosageForm))
+                                    .foregroundStyle(.teal)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(drug.displayName)
+                                        .font(.subheadline.weight(.semibold))
+                                    if let spec = drug.specification, !spec.isEmpty {
+                                        Text(spec)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button("更换") {
+                                    isChoosingDrug = true
+                                    drugSearchText = ""
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            HStack(spacing: 8) {
+                                Text("当前库存：\(DrugBarcodeHelper.formatQuantity(drug.remainingStock ?? 0)) \(DrugBarcodeHelper.defaultUnit(for: drug))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if let qty = Double(quantityText), qty > 0 {
+                                    Text("→ 入库后：\(DrugBarcodeHelper.formatQuantity((drug.remainingStock ?? 0) + qty)) \(unitText)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                }
                             }
                         }
-                        .pickerStyle(.menu)
-                        .onChange(of: selectedDrugID) { _, newValue in
-                            if let id = newValue, let drug = activeDrugs.first(where: { $0.id == id }) {
-                                applyDefaults(from: drug)
+                        .padding(10)
+                        .background(Color.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass")
+                                    .foregroundStyle(.secondary)
+                                TextField("手动搜索药品名 / 商品名 / 规格 / 条码", text: $drugSearchText)
+                                    .autocorrectionDisabled()
+                                if !drugSearchText.isEmpty {
+                                    Button {
+                                        drugSearchText = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                        }
-                    }
-                    if let drug = selectedDrug {
-                        HStack(spacing: 8) {
-                            Text("当前库存：\(DrugBarcodeHelper.formatQuantity(drug.remainingStock ?? 0)) \(DrugBarcodeHelper.defaultUnit(for: drug))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if let qty = Double(quantityText), qty > 0 {
-                                Text("→ 入库后：\(DrugBarcodeHelper.formatQuantity((drug.remainingStock ?? 0) + qty)) \(unitText)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            if searchedDrugs.isEmpty {
+                                Text(activeDrugs.isEmpty ? "药品库为空，请开启上方「作为新药品加入药品库」。" : "未搜索到「\(drugSearchText)」，可换个关键词或新建药品。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 4)
+                            } else {
+                                VStack(spacing: 6) {
+                                    ForEach(searchedDrugs) { drug in
+                                        Button {
+                                            selectedDrugID = drug.id
+                                            isChoosingDrug = false
+                                            drugSearchText = ""
+                                            applyDefaults(from: drug)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: DosageFormIcon.symbol(drug.dosageForm))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.teal)
+                                                    .frame(width: 24, height: 24)
+                                                    .background(Color.teal.opacity(0.12), in: Circle())
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(drug.displayName)
+                                                        .font(.subheadline.weight(.medium))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    if let spec = drug.specification, !spec.isEmpty {
+                                                        Text(spec)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
+                                                    }
+                                                }
+                                                Spacer()
+                                                if selectedDrugID == drug.id {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .foregroundStyle(.teal)
+                                                } else if let stock = drug.remainingStock {
+                                                    Text("\(DrugBarcodeHelper.formatQuantity(stock))\(DrugBarcodeHelper.defaultUnit(for: drug))")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 7)
+                                            .background(
+                                                (selectedDrugID == drug.id ? Color.teal.opacity(0.12) : Color.primary.opacity(0.03)),
+                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                if drugSearchText.isEmpty && activeDrugs.count > 8 {
+                                    Text("共 \(activeDrugs.count) 种药品，输入关键词可快速检索全部药品")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
@@ -757,18 +867,34 @@ struct DrugTraceScanSheet: View {
         if let matched = DrugBarcodeHelper.matchLocalDrug(barcode: code, in: activeDrugs) {
             createNewDrug = false
             selectedDrugID = matched.id
+            isChoosingDrug = false
             applyDefaults(from: matched)
-            matchStatus = "已自动匹配药品：\(matched.displayName)"
+            if case .traceCode20(let prefix7) = DrugBarcodeHelper.classify(code) {
+                matchStatus = "未检测到商品码，已按追溯码前7位（\(prefix7)）自动匹配：\(matched.displayName)"
+            } else {
+                matchStatus = "已自动匹配药品：\(matched.displayName)"
+            }
         } else if let preselectedDrug {
             createNewDrug = false
             selectedDrugID = preselectedDrug.id
+            isChoosingDrug = false
             applyDefaults(from: preselectedDrug)
-            matchHint = "该商品条码尚未绑定，确认入库后将自动绑定到「\(preselectedDrug.name)」，下次扫码即自动识别。"
+            if case .traceCode20(let prefix7) = DrugBarcodeHelper.classify(code) {
+                matchHint = "已提取追溯码前7位（\(prefix7)），入库后将自动绑定到「\(preselectedDrug.name)」。"
+            } else {
+                matchHint = "该商品条码尚未绑定，确认入库后将自动绑定到「\(preselectedDrug.name)」，下次扫码即自动识别。"
+            }
         } else {
             if activeDrugs.isEmpty {
                 createNewDrug = true
+            } else {
+                isChoosingDrug = true
             }
-            matchHint = "本地药品库暂未绑定该商品条码，请选择已有药品或新建药品，入库后将自动记住此商品条码。"
+            if case .traceCode20(let prefix7) = DrugBarcodeHelper.classify(code) {
+                matchHint = "已识别20位追溯码（前7位：\(prefix7)），暂未匹配到本地药品，请在下方搜索选择或新建药品以绑定。"
+            } else {
+                matchHint = "本地药品库暂未绑定该商品条码，请在下方搜索选择或新建药品，入库后将自动记住此条码。"
+            }
         }
     }
 
@@ -781,7 +907,8 @@ struct DrugTraceScanSheet: View {
         let unit = unitText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "份" : unitText.trimmingCharacters(in: .whitespacesAndNewlines)
         let isLooseManual = (entryMode == .looseManual)
         let barcode = isLooseManual ? nil : scannedBarcode.nilIfEmpty
-        let recordKey = DrugBarcodeHelper.generateStockInRecordKey(barcode: barcode)
+        let canonicalCode = barcode.map { DrugBarcodeHelper.canonicalDrugCode($0) }
+        let recordKey = DrugBarcodeHelper.generateStockInRecordKey(barcode: canonicalCode)
 
         let effectiveProduceDate: String? = trackExpiry
             ? (produceDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? DrugBarcodeHelper.formatISODate(produceDatePicker))
@@ -810,7 +937,7 @@ struct DrugTraceScanSheet: View {
                 companyCN: factoryNameText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                 dosageForm: newDrugForm.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                 specification: newDrugSpec.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                drugCode: barcode,
+                drugCode: canonicalCode,
                 remainingStock: addedQty,
                 lowStockThreshold: max(5, (addedQty * 0.2).rounded()),
                 packSize: isLooseManual ? nil : addedQty,
@@ -832,8 +959,8 @@ struct DrugTraceScanSheet: View {
             if (drug.stockUnit ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 drug.stockUnit = unit
             }
-            if let barcode, (drug.drugCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                drug.drugCode = barcode
+            if let canonicalCode, (drug.drugCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                drug.drugCode = canonicalCode
             }
             if (drug.approvalNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let approval = approvalNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
@@ -1376,9 +1503,9 @@ struct ProductBarcodePickerSheet: View {
                         isScanning: true,
                         isTorchOn: isTorchOn,
                         onCodeScanned: { raw in
-                            let normalized = DrugBarcodeHelper.normalizeBarcode(raw)
-                            guard !normalized.isEmpty else { return }
-                            onPicked(normalized)
+                            let canonical = DrugBarcodeHelper.canonicalDrugCode(raw)
+                            guard !canonical.isEmpty else { return }
+                            onPicked(canonical)
                             dismiss()
                         },
                         onCameraError: { err in
@@ -1394,7 +1521,7 @@ struct ProductBarcodePickerSheet: View {
                                 .frame(width: 240, height: 110)
                             VStack {
                                 HStack {
-                                    Label("对准药盒上的商品条码（69码）", systemImage: "barcode.viewfinder")
+                                    Label("对准商品条码（69码）或20位追溯码", systemImage: "barcode.viewfinder")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 10)
@@ -1434,7 +1561,7 @@ struct ProductBarcodePickerSheet: View {
                 #endif
 
                 HStack(spacing: 10) {
-                    TextField("手动输入商品条码（69码）", text: $manualCode)
+                    TextField("手动输入商品条码或20位追溯码", text: $manualCode)
                         #if os(iOS)
                         .keyboardType(.numberPad)
                         #endif
@@ -1443,9 +1570,9 @@ struct ProductBarcodePickerSheet: View {
                         .padding(.vertical, 10)
                         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     Button("确定") {
-                        let normalized = DrugBarcodeHelper.normalizeBarcode(manualCode)
-                        guard !normalized.isEmpty else { return }
-                        onPicked(normalized)
+                        let canonical = DrugBarcodeHelper.canonicalDrugCode(manualCode)
+                        guard !canonical.isEmpty else { return }
+                        onPicked(canonical)
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)

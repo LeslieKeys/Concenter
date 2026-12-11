@@ -2428,28 +2428,33 @@ struct AddDrugView: View {
             Form {
                 Section {
                     HStack {
-                        TextField("商品条码（如 69 码，选填）", text: $drugCode)
+                        TextField("商品条码（69码）或追溯码前7位", text: $drugCode)
                             #if os(iOS)
                             .keyboardType(.numberPad)
                             #endif
                         Button {
                             showingBarcodeScanner = true
                         } label: {
-                            Label("扫商品码", systemImage: "barcode.viewfinder")
+                            Label("扫码", systemImage: "barcode.viewfinder")
                                 .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
+                    if let prefix7 = DrugBarcodeHelper.tracePrefix7(drugCode) {
+                        Label("已识别追溯码前 7 位（\(prefix7)），无商品码时将按此前缀自动匹配同款药品。", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.indigo)
+                    }
                     if let dup = duplicateBarcodeDrug {
-                        Label("该商品条码已绑定药品「\(dup.displayName)」，可直接去首页扫码补货，避免重复建档。", systemImage: "exclamationmark.triangle.fill")
+                        Label("该编码已绑定药品「\(dup.displayName)」，可直接去首页扫码补货，避免重复建档。", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
                 } header: {
-                    Text("商品条码")
+                    Text("商品条码 / 追溯码前缀")
                 } footer: {
-                    Text("绑定药盒上的 69 开头商品条码后，后续在首页扫码即可自动识别该药品并入库。")
+                    Text("优先扫描药盒上的 69 商品条码；若无商品码，扫描 20 位药品追溯码会自动提取前 7 位用于本地识别。")
                 }
                 Section("基本信息") {
                     TextField("通用名称", text: $name)
@@ -2482,7 +2487,7 @@ struct AddDrugView: View {
     }
 
     private func save() async {
-        let normalizedCode = DrugBarcodeHelper.normalizeBarcode(drugCode)
+        let normalizedCode = DrugBarcodeHelper.canonicalDrugCode(drugCode)
         let parsedSpec = DrugBarcodeHelper.parsePackSpec(nil, specification: specification, dosageForm: dosageForm)
         let resolvedPackSize = Double(packSize) ?? parsedSpec.quantity
         let trimmedUnit = stockUnit.trimmingCharacters(in: .whitespacesAndNewlines)
