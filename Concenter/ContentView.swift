@@ -2089,6 +2089,7 @@ struct DrugEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State var drug: Drug
     var onSave: (Drug) -> Void
+    @State private var showingBarcodeScanner = false
     @State private var error: String?
 
     var body: some View {
@@ -2105,7 +2106,20 @@ struct DrugEditorView: View {
                     TextField("剂型", text: optional(\.dosageForm))
                     Label(drug.dosageForm ?? "其他剂型", systemImage: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal)
                     TextField("规格", text: optional(\.specification))
-                    TextField("商品条码（如 69 码）", text: optional(\.drugCode))
+                    HStack {
+                        TextField("商品条码（如 69 码）", text: optional(\.drugCode))
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
+                        Button {
+                            showingBarcodeScanner = true
+                        } label: {
+                            Label("扫码", systemImage: "barcode.viewfinder")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                     TextField("编码备注", text: optional(\.drugCodeRemark))
                 }
                 Section("药代动力学") {
@@ -2128,6 +2142,11 @@ struct DrugEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await save() } } }
+            }
+            .sheet(isPresented: $showingBarcodeScanner) {
+                ProductBarcodePickerSheet { code in
+                    drug.drugCode = code
+                }
             }
         }
     }
@@ -2382,28 +2401,62 @@ struct CustomCurveEditorView: View {
 struct AddDrugView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @Query private var existingDrugs: [LocalDrug]
     var onSave: (LocalDrug) -> Void
     @State private var name = ""
     @State private var tradeName = ""
     @State private var dosageForm = ""
     @State private var specification = ""
+    @State private var drugCode = ""
     @State private var halflife = ""
     @State private var tmax = ""
     @State private var remainingStock = ""
     @State private var lowStockThreshold = ""
     @State private var packSize = ""
     @State private var stockUnit = ""
+    @State private var showingBarcodeScanner = false
     @State private var error: String?
+
+    private var duplicateBarcodeDrug: LocalDrug? {
+        let code = DrugBarcodeHelper.normalizeBarcode(drugCode)
+        guard !code.isEmpty else { return nil }
+        return DrugBarcodeHelper.matchLocalDrug(barcode: code, in: existingDrugs)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    HStack {
+                        TextField("商品条码（如 69 码，选填）", text: $drugCode)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
+                        Button {
+                            showingBarcodeScanner = true
+                        } label: {
+                            Label("扫商品码", systemImage: "barcode.viewfinder")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    if let dup = duplicateBarcodeDrug {
+                        Label("该商品条码已绑定药品「\(dup.displayName)」，可直接去首页扫码补货，避免重复建档。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("商品条码")
+                } footer: {
+                    Text("绑定药盒上的 69 开头商品条码后，后续在首页扫码即可自动识别该药品并入库。")
+                }
                 Section("基本信息") {
                     TextField("通用名称", text: $name)
                     TextField("商品名", text: $tradeName)
                     TextField("剂型（片剂、喷剂等）", text: $dosageForm)
                     Label(dosageForm.isEmpty ? "其他剂型" : dosageForm, systemImage: DosageFormIcon.symbol(dosageForm)).foregroundStyle(.teal)
-                    TextField("规格", text: $specification)
+                    TextField("规格（如 10mg*14片/盒）", text: $specification)
                 }
                 Section("药代与库存（可选）") {
                     TextField("半衰期（小时）", text: $halflife)
@@ -2414,25 +2467,38 @@ struct AddDrugView: View {
                     TextField("库存单位（片 / 粒 / 袋 / ml）", text: $stockUnit)
                 }
                 if let error { Text(error).foregroundStyle(.red) }
-            }.navigationTitle("添加药品").toolbar {
+            }
+            .navigationTitle("添加药品")
+            .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("添加") { Task { await save() } }.disabled(name.isEmpty) }
+                ToolbarItem(placement: .confirmationAction) { Button("添加") { Task { await save() } }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+            }
+            .sheet(isPresented: $showingBarcodeScanner) {
+                ProductBarcodePickerSheet { code in
+                    drugCode = code
+                }
             }
         }
     }
 
     private func save() async {
+        let normalizedCode = DrugBarcodeHelper.normalizeBarcode(drugCode)
+        let parsedSpec = DrugBarcodeHelper.parsePackSpec(nil, specification: specification, dosageForm: dosageForm)
+        let resolvedPackSize = Double(packSize) ?? parsedSpec.quantity
+        let trimmedUnit = stockUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedUnit = trimmedUnit.isEmpty ? parsedSpec.unit : trimmedUnit
         let drug = LocalDrug(
-            name: name,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             tradeName: tradeName.isEmpty ? nil : tradeName,
             dosageForm: dosageForm.isEmpty ? nil : dosageForm,
             specification: specification.isEmpty ? nil : specification,
+            drugCode: normalizedCode.isEmpty ? nil : normalizedCode,
             halflifeHours: Double(halflife),
             tmaxHours: Double(tmax),
             remainingStock: Double(remainingStock),
             lowStockThreshold: Double(lowStockThreshold),
-            packSize: Double(packSize),
-            stockUnit: stockUnit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : stockUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+            packSize: resolvedPackSize,
+            stockUnit: resolvedUnit
         )
         modelContext.insert(drug)
         do { try modelContext.save(); onSave(drug); dismiss() } catch { self.error = error.localizedDescription }

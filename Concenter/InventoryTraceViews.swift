@@ -1342,3 +1342,129 @@ struct StockManagementView: View {
         .presentationDetents([.medium])
     }
 }
+
+// MARK: - Lightweight Product Barcode Picker Sheet (for AddDrugView / DrugEditorView)
+
+struct ProductBarcodePickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var onPicked: (String) -> Void
+
+    @State private var manualCode = ""
+    @State private var isTorchOn = false
+    @State private var cameraError: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                #if os(iOS)
+                if let cameraError {
+                    VStack(spacing: 10) {
+                        Image(systemName: "camera.fill")
+                            .font(.title)
+                            .foregroundStyle(.secondary)
+                        Text(cameraError)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 220)
+                    .padding()
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                } else {
+                    BarcodeScannerView(
+                        isScanning: true,
+                        isTorchOn: isTorchOn,
+                        onCodeScanned: { raw in
+                            let normalized = DrugBarcodeHelper.normalizeBarcode(raw)
+                            guard !normalized.isEmpty else { return }
+                            onPicked(normalized)
+                            dismiss()
+                        },
+                        onCameraError: { err in
+                            cameraError = err
+                        }
+                    )
+                    .frame(height: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay(
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.85), lineWidth: 2)
+                                .frame(width: 240, height: 110)
+                            VStack {
+                                HStack {
+                                    Label("对准药盒上的商品条码（69码）", systemImage: "barcode.viewfinder")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(.black.opacity(0.55), in: Capsule())
+                                    Spacer()
+                                    Button {
+                                        isTorchOn.toggle()
+                                    } label: {
+                                        Image(systemName: isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(isTorchOn ? .yellow : .white)
+                                            .padding(8)
+                                            .background(.black.opacity(0.55), in: Circle())
+                                    }
+                                    .accessibilityLabel(isTorchOn ? "关闭手电筒" : "打开手电筒")
+                                }
+                                Spacer()
+                            }
+                            .padding(12)
+                        }
+                    )
+                }
+                #else
+                VStack(spacing: 8) {
+                    Image(systemName: "barcode.viewfinder")
+                        .font(.largeTitle)
+                        .foregroundStyle(.teal)
+                    Text("macOS 端请在下方输入或粘贴商品条码（69码）")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+                .padding(14)
+                .concenterGlassCard(tint: .teal)
+                #endif
+
+                HStack(spacing: 10) {
+                    TextField("手动输入商品条码（69码）", text: $manualCode)
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    Button("确定") {
+                        let normalized = DrugBarcodeHelper.normalizeBarcode(manualCode)
+                        guard !normalized.isEmpty else { return }
+                        onPicked(normalized)
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(manualCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                Spacer()
+            }
+            .padding(16)
+            .navigationTitle("扫描商品条码")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
