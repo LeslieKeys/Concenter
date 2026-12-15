@@ -42,8 +42,7 @@
           "kind": "copy",
           "name": "Embed Foundation Extensions",
           "bundle-base-path": "plugins-directory",
-        },
-        {
+        }, {
           "kind": "copy",
           "name": "Embed Watch Content",
           "bundle-base-path": "contents-directory",
@@ -54,7 +53,7 @@
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "CODE_SIGN_IDENTITY[sdk=macosx*]": "-",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "36",
+        "CURRENT_PROJECT_VERSION": "37",
         "ENABLE_APP_SANDBOX": "YES",
         "ENABLE_INCOMING_NETWORK_CONNECTIONS": "NO",
         "ENABLE_OUTGOING_NETWORK_CONNECTIONS": "YES",
@@ -113,7 +112,7 @@
       ],
       "build-settings": {
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "36",
+        "CURRENT_PROJECT_VERSION": "37",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "ConcenterWidgets-Info.plist",
         "INFOPLIST_KEY_CFBundleDisplayName": "ConcenterWidgets",
@@ -149,13 +148,13 @@
       "build-settings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "36",
+        "CURRENT_PROJECT_VERSION": "37",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "ConcenterWatch-Info.plist",
         "INFOPLIST_KEY_CFBundleDisplayName": "Concenter",
         "INFOPLIST_KEY_WKCompanionAppBundleIdentifier": "com.leslie.concenter.9LJX76PDP8",
         "MARKETING_VERSION": "1.2.0",
-        "PRODUCT_BUNDLE_IDENTIFIER": "com.leslie.concenter.watchkitapp",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.leslie.concenter.9LJX76PDP8.watchkitapp",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "SDKROOT": "watchos",
         "SKIP_INSTALL": "YES",
