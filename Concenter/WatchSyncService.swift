@@ -61,30 +61,38 @@ final class WatchSyncManager: NSObject {
         }
         if session.activationState != .activated {
             session.activate()
+        } else {
+            pushTodaySnapshot(context: container.mainContext, forceTransferUserInfo: true)
         }
         #endif
-        pushTodaySnapshot(context: container.mainContext)
     }
 
-    func pushTodaySnapshot(context: ModelContext) {
+    func pushTodaySnapshot(context: ModelContext, forceTransferUserInfo: Bool = false) {
         #if os(iOS)
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated else { return }
-        guard session.isPaired, session.isWatchAppInstalled else { return }
+        guard session.isPaired else { return }
         guard let data = encodedSnapshot(context: context) else { return }
 
+        // Always update ApplicationContext (works even if isWatchAppInstalled reports false under sideloading)
         try? session.updateApplicationContext([
             "snapshot": data,
             "updatedAt": Date.now.timeIntervalSince1970
         ])
 
+        // Real-time push when watch is currently reachable
         if session.isReachable {
             session.sendMessage(
                 ["type": "snapshot", "payload": data],
                 replyHandler: nil,
-                errorHandler: nil
+                errorHandler: { _ in
+                    session.transferUserInfo(["type": "snapshot", "payload": data])
+                }
             )
+        } else if forceTransferUserInfo {
+            // Guaranteed queued delivery when watch wakes up
+            session.transferUserInfo(["type": "snapshot", "payload": data])
         }
         #endif
     }
@@ -213,7 +221,7 @@ extension WatchSyncManager: WCSessionDelegate {
         guard activationState == .activated else { return }
         Task { @MainActor in
             if let context = self.container?.mainContext {
-                self.pushTodaySnapshot(context: context)
+                self.pushTodaySnapshot(context: context, forceTransferUserInfo: true)
             }
         }
     }
@@ -227,7 +235,33 @@ extension WatchSyncManager: WCSessionDelegate {
     nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
         Task { @MainActor in
             if let context = self.container?.mainContext {
+                self.pushTodaySnapshot(context: context, forceTransferUserInfo: true)
+            }
+        }
+    }
+
+    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
+        guard session.isReachable else { return }
+        Task { @MainActor in
+            if let context = self.container?.mainContext {
                 self.pushTodaySnapshot(context: context)
+            }
+        }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        let type = message["type"] as? String
+        let actionData = message["payload"] as? Data
+        Task { @MainActor in
+            guard let context = self.container?.mainContext else { return }
+            if type == "requestSync" {
+                self.pushTodaySnapshot(context: context, forceTransferUserInfo: true)
+            } else if type == "checkInAction", let actionData {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .secondsSince1970
+                if let action = try? decoder.decode(WatchCheckInAction.self, from: actionData) {
+                    _ = self.applyWatchAction(action)
+                }
             }
         }
     }
@@ -242,6 +276,10 @@ extension WatchSyncManager: WCSessionDelegate {
             }
             if type == "requestSync" {
                 if let data = self.encodedSnapshot(context: context) {
+                    try? session.updateApplicationContext([
+                        "snapshot": data,
+                        "updatedAt": Date.now.timeIntervalSince1970
+                    ])
                     replyHandler(["payload": data])
                 } else {
                     replyHandler(["error": "encode_failed"])
@@ -262,13 +300,18 @@ extension WatchSyncManager: WCSessionDelegate {
     }
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
-        guard (userInfo["type"] as? String) == "checkInAction",
-              let actionData = userInfo["payload"] as? Data else { return }
+        let type = userInfo["type"] as? String
+        let actionData = userInfo["payload"] as? Data
         Task { @MainActor in
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .secondsSince1970
-            if let action = try? decoder.decode(WatchCheckInAction.self, from: actionData) {
-                _ = self.applyWatchAction(action)
+            guard let context = self.container?.mainContext else { return }
+            if type == "requestSync" {
+                self.pushTodaySnapshot(context: context, forceTransferUserInfo: true)
+            } else if type == "checkInAction", let actionData {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .secondsSince1970
+                if let action = try? decoder.decode(WatchCheckInAction.self, from: actionData) {
+                    _ = self.applyWatchAction(action)
+                }
             }
         }
     }

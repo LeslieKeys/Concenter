@@ -2,6 +2,7 @@ import SwiftUI
 import SwiftData
 
 @main struct MyApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var container: ModelContainer?
     @State private var startupError: String?
     @State private var showingResetConfirmation = false
@@ -31,6 +32,11 @@ import SwiftData
                         try? await ReminderService.refresh(context: container.mainContext)
                         await MedicationLiveActivityManager.syncUpcoming(context: container.mainContext)
                         await syncCoordinator.syncIfNeeded(context: container.mainContext)
+                    }
+                    .onChange(of: scenePhase) { _, newPhase in
+                        if newPhase == .active {
+                            WatchSyncManager.shared.pushTodaySnapshot(context: container.mainContext, forceTransferUserInfo: true)
+                        }
                     }
             } else {
                 VStack(spacing: 16) {

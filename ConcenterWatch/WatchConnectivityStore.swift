@@ -49,8 +49,22 @@ final class WatchConnectivityStore: NSObject {
     var snapshot: WatchTodaySnapshot?
     var isSyncing = false
     var isPhoneReachable = false
+    var sessionStateText = "未启动"
     var lastSyncedAt: Date?
     var statusNotice: String?
+    var lastErrorText: String?
+
+    var appVersionShort: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.0"
+    }
+
+    var appBuildNumber: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+    }
+
+    var appVersionDisplay: String {
+        "v\(appVersionShort) (Build \(appBuildNumber))"
+    }
 
     var todayDateKey: String {
         let comps = Calendar.current.dateComponents([.year, .month, .day], from: .now)
@@ -73,15 +87,18 @@ final class WatchConnectivityStore: NSObject {
     }
 
     func activate() {
-        guard WCSession.isSupported() else { return }
+        guard WCSession.isSupported() else {
+            sessionStateText = "不支持"
+            return
+        }
         let session = WCSession.default
         if session.delegate !== self {
             session.delegate = self
         }
+        updateSessionDiagnostics(session)
         if session.activationState != .activated {
             session.activate()
         } else {
-            isPhoneReachable = session.isReachable
             if let data = session.receivedApplicationContext["snapshot"] as? Data {
                 applySnapshotData(data)
             }
@@ -92,31 +109,48 @@ final class WatchConnectivityStore: NSObject {
     func requestSyncFromPhone() {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
-        guard session.activationState == .activated else { return }
-        isPhoneReachable = session.isReachable
+        updateSessionDiagnostics(session)
+        guard session.activationState == .activated else {
+            session.activate()
+            return
+        }
 
         if let contextData = session.receivedApplicationContext["snapshot"] as? Data {
             applySnapshotData(contextData)
         }
 
         guard session.isReachable else {
-            statusNotice = "待连接 iPhone 自动同步"
+            // Queue a background sync request so iPhone pushes back as soon as it wakes
+            session.transferUserInfo([
+                "type": "requestSync",
+                "requestedAt": Date.now.timeIntervalSince1970
+            ])
+            statusNotice = "已发送同步请求，等待 iPhone 响应"
             return
         }
 
         isSyncing = true
         statusNotice = nil
+        lastErrorText = nil
         session.sendMessage(["type": "requestSync"]) { [weak self] reply in
             Task { @MainActor in
                 guard let self else { return }
                 self.isSyncing = false
                 if let data = reply["payload"] as? Data {
                     self.applySnapshotData(data)
+                } else if let err = reply["error"] as? String {
+                    self.lastErrorText = err
                 }
             }
-        } errorHandler: { [weak self] _ in
+        } errorHandler: { [weak self] error in
+            session.transferUserInfo([
+                "type": "requestSync",
+                "requestedAt": Date.now.timeIntervalSince1970
+            ])
             Task { @MainActor in
                 self?.isSyncing = false
+                self?.lastErrorText = error.localizedDescription
+                self?.statusNotice = "正在后台等待 iPhone 同步"
             }
         }
     }
@@ -187,6 +221,16 @@ final class WatchConnectivityStore: NSObject {
         }
     }
 
+    private func updateSessionDiagnostics(_ session: WCSession) {
+        isPhoneReachable = session.isReachable
+        switch session.activationState {
+        case .activated: sessionStateText = "已激活"
+        case .inactive: sessionStateText = "未激活"
+        case .notActivated: sessionStateText = "等待激活"
+        @unknown default: sessionStateText = "未知"
+        }
+    }
+
     private func applySnapshotData(_ data: Data) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
@@ -194,6 +238,7 @@ final class WatchConnectivityStore: NSObject {
         snapshot = decoded
         lastSyncedAt = decoded.generatedAt
         statusNotice = nil
+        lastErrorText = nil
         saveCachedSnapshot(decoded)
     }
 
@@ -218,11 +263,12 @@ final class WatchConnectivityStore: NSObject {
 
 extension WatchConnectivityStore: WCSessionDelegate {
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
-        guard activationState == .activated else { return }
         let contextData = session.receivedApplicationContext["snapshot"] as? Data
-        let reachable = session.isReachable
+        let errText = error?.localizedDescription
         Task { @MainActor in
-            self.isPhoneReachable = reachable
+            self.updateSessionDiagnostics(session)
+            if let errText { self.lastErrorText = errText }
+            guard activationState == .activated else { return }
             if let contextData {
                 self.applySnapshotData(contextData)
             }
@@ -233,7 +279,7 @@ extension WatchConnectivityStore: WCSessionDelegate {
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
         let reachable = session.isReachable
         Task { @MainActor in
-            self.isPhoneReachable = reachable
+            self.updateSessionDiagnostics(session)
             if reachable {
                 self.requestSyncFromPhone()
             }
@@ -250,6 +296,14 @@ extension WatchConnectivityStore: WCSessionDelegate {
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
         guard (message["type"] as? String) == "snapshot",
               let data = message["payload"] as? Data else { return }
+        Task { @MainActor in
+            self.applySnapshotData(data)
+        }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        guard (userInfo["type"] as? String) == "snapshot",
+              let data = userInfo["payload"] as? Data else { return }
         Task { @MainActor in
             self.applySnapshotData(data)
         }

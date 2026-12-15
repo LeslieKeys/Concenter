@@ -40,9 +40,26 @@ struct WatchContentView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        WatchAboutView()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("版本与同步")
+                                    .font(.footnote.weight(.medium))
+                                Text(store.appVersionDisplay)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Circle()
+                                .fill(store.isPhoneReachable ? Color.green : Color.orange)
+                                .frame(width: 7, height: 7)
+                        }
+                    }
                     syncFooter
+                        .listRowBackground(Color.clear)
                 }
-                .listRowBackground(Color.clear)
             }
             .navigationTitle("今日用药")
             .toolbar {
@@ -89,7 +106,7 @@ struct WatchContentView: View {
                     systemImage: allDone ? "checkmark.seal.fill" : "pills.fill"
                 )
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(allDone ? .green : .teal)
+                .foregroundStyle(allDone ? Color.green : Color.teal)
                 Spacer()
             }
             ProgressView(value: Double(takenItems.count), total: Double(max(1, items.count)))
@@ -138,7 +155,7 @@ struct WatchContentView: View {
             HStack(spacing: 8) {
                 Image(systemName: item.isTaken ? "checkmark.circle.fill" : symbol(for: item.icon))
                     .font(.title3)
-                    .foregroundStyle(item.isTaken ? .green : .teal)
+                    .foregroundStyle(item.isTaken ? Color.green : Color.teal)
                     .frame(width: 24)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -196,5 +213,47 @@ struct WatchContentView: View {
         if ["糖浆", "口服液", "溶液", "液"].contains(where: value.contains) { return "waterbottle.fill" }
         if ["胶囊", "capsule", "片", "丸", "颗粒", "散"].contains(where: value.contains) { return "pills.fill" }
         return "cross.case.fill"
+    }
+}
+
+struct WatchAboutView: View {
+    @Environment(WatchConnectivityStore.self) private var store
+
+    var body: some View {
+        List {
+            Section("应用版本") {
+                LabeledContent("版本", value: store.appVersionShort)
+                LabeledContent("构建号", value: store.appBuildNumber)
+            }
+
+            Section("同步状态") {
+                LabeledContent("连接会话", value: store.sessionStateText)
+                LabeledContent("iPhone 状态") {
+                    Text(store.isPhoneReachable ? "在线" : "后台/离线")
+                        .foregroundStyle(store.isPhoneReachable ? Color.green : Color.orange)
+                }
+                LabeledContent("今日计划", value: "\(store.todayItems.count) 条")
+                if let last = store.lastSyncedAt {
+                    LabeledContent("上次同步", value: last.formatted(date: .omitted, time: .shortened))
+                } else {
+                    LabeledContent("上次同步", value: "尚未同步")
+                }
+                if let err = store.lastErrorText {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Section {
+                Button {
+                    store.requestSyncFromPhone()
+                } label: {
+                    Label(store.isSyncing ? "正在同步…" : "立即同步 iPhone 数据", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(store.isSyncing)
+            }
+        }
+        .navigationTitle("关于 Concenter")
     }
 }
