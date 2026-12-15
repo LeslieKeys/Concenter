@@ -7,7 +7,7 @@
 	<key>WKApplication</key>
 	<true/>
 	<key>WKCompanionAppBundleIdentifier</key>
-	<string>com.leslie.concenter.9LJX76PDP8</string>
+	<string>com.leslie.concenter</string>
 	<key>WKRunsIndependentlyOfCompanionApp</key>
 	<true/>
 </dict>
