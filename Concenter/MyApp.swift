@@ -26,6 +26,7 @@ import SwiftData
                     .environment(syncCoordinator)
                     .task(id: ObjectIdentifier(container)) {
                         ReminderNotificationDelegate.shared.attach(container: container)
+                        WatchSyncManager.shared.attach(container: container)
                         syncCoordinator.attach(container: container)
                         try? await ReminderService.refresh(context: container.mainContext)
                         await MedicationLiveActivityManager.syncUpcoming(context: container.mainContext)

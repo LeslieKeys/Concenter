@@ -39,6 +39,7 @@ enum MedicationLiveActivityManager {
     }
 
     static func syncUpcoming(context: ModelContext, forceShowToday: Bool = false) async {
+        WatchSyncManager.shared.pushTodaySnapshot(context: context)
         #if canImport(ActivityKit) && os(iOS)
         pendingLeadTask?.cancel()
         pendingLeadTask = nil
