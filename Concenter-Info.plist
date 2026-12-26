@@ -20,7 +20,7 @@
 		</dict>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Concenter 需要使用相机扫描药品商品条码，以快速匹配本地药品并管理库存与有效期。</string>
+	<string>Concenter 需要使用相机扫描药品条码以及拍照离线识别就诊病历单（图片仅在本机处理）。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

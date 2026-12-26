@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
@@ -16,6 +17,8 @@ struct CaseRecordsView: View {
     @State private var search = ""
     @State private var selectedDepartment: String? = nil
     @State private var showingAdd = false
+    @State private var showingOCR = false
+    @State private var ocrPrefilledRecord: ParsedMedicalRecord?
     @State private var editingRecord: LocalCaseRecord?
     @State private var deletingRecord: LocalCaseRecord?
     @State private var showingImport = false
@@ -169,6 +172,13 @@ struct CaseRecordsView: View {
         .navigationTitle("就诊病历")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showingOCR = true
+                } label: {
+                    Label("拍照识别病历", systemImage: "doc.viewfinder")
+                }
+                .help("拍照或选图离线 OCR 识别病历")
+
                 Menu {
                     Button("导入病历 CSV / XLSX", systemImage: "square.and.arrow.down") {
                         showingImport = true
@@ -184,6 +194,7 @@ struct CaseRecordsView: View {
                 .help("导入病历表格或下载模板")
 
                 Button {
+                    ocrPrefilledRecord = nil
                     showingAdd = true
                 } label: {
                     Label("新增病历", systemImage: "plus")
@@ -194,8 +205,16 @@ struct CaseRecordsView: View {
         .onAppear {
             if templateURL == nil { templateURL = XLSXTemplateGenerator.caseTemplateURL() }
         }
-        .sheet(isPresented: $showingAdd) {
-            CaseEditorView { }
+        .sheet(isPresented: $showingOCR) {
+            MedicalRecordOCRSheet { parsed in
+                ocrPrefilledRecord = parsed
+                showingAdd = true
+            }
+        }
+        .sheet(isPresented: $showingAdd, onDismiss: {
+            ocrPrefilledRecord = nil
+        }) {
+            CaseEditorView(prefilled: ocrPrefilledRecord) { }
         }
         .sheet(item: $editingRecord) { record in
             CaseEditorView(existingRecord: record) { }
@@ -252,14 +271,25 @@ struct CaseRecordsView: View {
 
             VStack(spacing: 10) {
                 Button {
-                    showingAdd = true
+                    showingOCR = true
                 } label: {
-                    Label("记录一次就诊", systemImage: "plus.circle.fill")
+                    Label("拍照 / 相册识别病历（离线 OCR）", systemImage: "doc.viewfinder.fill")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                 }
                 .concenterPrimaryButton()
+
+                Button {
+                    ocrPrefilledRecord = nil
+                    showingAdd = true
+                } label: {
+                    Label("手动记录一次就诊", systemImage: "plus.circle")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .concenterSecondaryButton()
 
                 Button {
                     showingImport = true
@@ -304,14 +334,26 @@ struct CaseRecordsView: View {
                 }
             }
             Spacer()
-            Button {
-                showingAdd = true
-            } label: {
-                Label("记一笔", systemImage: "plus")
-                    .font(.caption.weight(.semibold))
+            HStack(spacing: 8) {
+                Button {
+                    showingOCR = true
+                } label: {
+                    Label("拍照识别", systemImage: "doc.viewfinder")
+                        .font(.caption.weight(.semibold))
+                }
+                .concenterSecondaryButton()
+                .controlSize(.small)
+
+                Button {
+                    ocrPrefilledRecord = nil
+                    showingAdd = true
+                } label: {
+                    Label("记一笔", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .concenterPrimaryButton()
+                .controlSize(.small)
             }
-            .concenterPrimaryButton()
-            .controlSize(.small)
         }
         .padding(14)
         .concenterGlassCard(tint: .teal)
@@ -671,6 +713,7 @@ struct CaseEditorView: View {
     @Query(sort: \LocalCaseRecord.date, order: .reverse) private var existingCases: [LocalCaseRecord]
 
     var existingRecord: LocalCaseRecord? = nil
+    var prefilled: ParsedMedicalRecord? = nil
     var onSave: () -> Void
 
     @State private var date = Date.now
@@ -681,6 +724,7 @@ struct CaseEditorView: View {
     @State private var prescriptions = ""
     @State private var hospital = ""
     @State private var physician = ""
+    @State private var showingOCR = false
     @State private var error: String?
 
     private static let presetDepartments = ["心身医学科", "神经内科", "内科", "呼吸内科", "皮肤科", "眼科", "口腔科", "体检"]
@@ -715,8 +759,9 @@ struct CaseEditorView: View {
         return items
     }
 
-    init(existingRecord: LocalCaseRecord? = nil, onSave: @escaping () -> Void) {
+    init(existingRecord: LocalCaseRecord? = nil, prefilled: ParsedMedicalRecord? = nil, onSave: @escaping () -> Void) {
         self.existingRecord = existingRecord
+        self.prefilled = prefilled
         self.onSave = onSave
         if let record = existingRecord {
             _date = State(initialValue: record.date)
@@ -731,12 +776,38 @@ struct CaseEditorView: View {
             _prescriptions = State(initialValue: record.prescriptions)
             _hospital = State(initialValue: record.hospital)
             _physician = State(initialValue: record.physician)
+        } else if let prefilled {
+            let baseDate = prefilled.date ?? Date.now
+            _date = State(initialValue: baseDate)
+            let parts = prefilled.time.split(separator: ":").compactMap { Int($0) }
+            if parts.count == 2,
+               let parsed = Calendar.current.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: baseDate) {
+                _time = State(initialValue: parsed)
+            }
+            _department = State(initialValue: prefilled.department)
+            _chiefComplaint = State(initialValue: prefilled.chiefComplaint)
+            _diagnosis = State(initialValue: prefilled.diagnosis)
+            _prescriptions = State(initialValue: prefilled.prescriptions)
+            _hospital = State(initialValue: prefilled.hospital)
+            _physician = State(initialValue: prefilled.physician)
         }
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        showingOCR = true
+                    } label: {
+                        Label("拍照 / 相册离线 OCR 识别填充", systemImage: "doc.viewfinder.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.teal)
+                    }
+                } footer: {
+                    Text("支持拍摄多页门诊记录单，系统 Vision 引擎完全在本机离线识别，不上传任何图片。")
+                }
+
                 Section("就诊信息") {
                     DatePicker("就诊日期", selection: $date, displayedComponents: .date)
                     DatePicker("就诊时间", selection: $time, displayedComponents: .hourAndMinute)
@@ -826,7 +897,27 @@ struct CaseEditorView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
             }
+            .sheet(isPresented: $showingOCR) {
+                MedicalRecordOCRSheet { parsed in
+                    applyParsedOCR(parsed)
+                }
+            }
         }
+    }
+
+    private func applyParsedOCR(_ parsed: ParsedMedicalRecord) {
+        if let d = parsed.date { date = d }
+        let parts = parsed.time.split(separator: ":").compactMap { Int($0) }
+        if parts.count == 2,
+           let t = Calendar.current.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: date) {
+            time = t
+        }
+        if !parsed.hospital.isEmpty { hospital = parsed.hospital }
+        if !parsed.department.isEmpty { department = parsed.department }
+        if !parsed.physician.isEmpty { physician = parsed.physician }
+        if !parsed.chiefComplaint.isEmpty { chiefComplaint = parsed.chiefComplaint }
+        if !parsed.diagnosis.isEmpty { diagnosis = parsed.diagnosis }
+        if !parsed.prescriptions.isEmpty { prescriptions = parsed.prescriptions }
     }
 
     private func appendDrugToPrescriptions(_ drug: LocalDrug) {
@@ -875,3 +966,312 @@ struct CaseEditorView: View {
         }
     }
 }
+
+// MARK: - Offline Medical Record OCR Sheet (拍照 / 相册多页识别)
+
+struct MedicalRecordOCRSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var onApply: (ParsedMedicalRecord) -> Void
+
+    #if os(iOS)
+    @State private var images: [UIImage] = []
+    @State private var showingCamera = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    #elseif os(macOS)
+    @State private var images: [NSImage] = []
+    @State private var showingImageImporter = false
+    #endif
+
+    @State private var isRecognizing = false
+    @State private var parsedResult: ParsedMedicalRecord?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    // Capture / pick card
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("选择或拍摄病历照片", systemImage: "doc.viewfinder")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("本机离线 OCR")
+                                .concenterTag(color: .teal)
+                        }
+
+                        Text("支持拍摄多页门诊记录单（按页序自动拼接识别），所有图片仅在本机内存处理，不上传任何服务器。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        #if os(iOS)
+                        HStack(spacing: 10) {
+                            Button {
+                                showingCamera = true
+                            } label: {
+                                Label(images.isEmpty ? "拍照上传" : "继续拍下一页", systemImage: "camera.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .concenterPrimaryButton()
+                            .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
+
+                            PhotosPicker(selection: $selectedPhotoItems, maxSelectionCount: 6, matching: .images) {
+                                Label("从相册选择", systemImage: "photo.on.rectangle.angled")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .concenterSecondaryButton()
+                        }
+                        #elseif os(macOS)
+                        Button {
+                            showingImageImporter = true
+                        } label: {
+                            Label("选择病历图片文件", systemImage: "photo.on.rectangle.angled")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .concenterPrimaryButton()
+                        #endif
+
+                        if !images.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    ForEach(Array(images.enumerated()), id: \.offset) { idx, img in
+                                        ZStack(alignment: .topTrailing) {
+                                            #if os(iOS)
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 96, height: 128)
+                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            #elseif os(macOS)
+                                            Image(nsImage: img)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 96, height: 128)
+                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            #endif
+
+                                            Button {
+                                                images.remove(at: idx)
+                                                parsedResult = nil
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .foregroundStyle(.white, .black.opacity(0.65))
+                                                    .padding(4)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                        .overlay(alignment: .bottomLeading) {
+                                            Text("第\(idx + 1)页")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(.black.opacity(0.55), in: Capsule())
+                                                .padding(4)
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+
+                            Button {
+                                Task { await runOCR() }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isRecognizing {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "text.viewfinder")
+                                    }
+                                    Text(isRecognizing ? "正在本机识别文字…" : "开始识别（共 \(images.count) 页）")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                            }
+                            .concenterPrimaryButton()
+                            .disabled(isRecognizing)
+                        }
+                    }
+                    .padding(16)
+                    .concenterGlassCard(tint: .teal)
+
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                    }
+
+                    if let parsed = parsedResult {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Label("结构化识别结果", systemImage: "checkmark.seal.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                Spacer()
+                                Text("可在下一步微调")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            previewRow("医院", parsed.hospital)
+                            previewRow("科室", parsed.department)
+                            previewRow("日期时间", [
+                                parsed.date?.formatted(date: .abbreviated, time: .omitted),
+                                parsed.time.isEmpty ? nil : parsed.time
+                            ].compactMap { $0 }.joined(separator: " "))
+                            previewRow("医师", parsed.physician)
+                            previewRow("诊断", parsed.diagnosis)
+                            previewRow("主诉/病史", parsed.chiefComplaint)
+                            previewRow("处方/处理", parsed.prescriptions)
+
+                            DisclosureGroup("查看 OCR 原始全文（便于核对印章遮挡处）") {
+                                Text(parsed.rawText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.top, 6)
+                            }
+                            .font(.caption.weight(.medium))
+
+                            Button {
+                                onApply(parsed)
+                                dismiss()
+                            } label: {
+                                Label("填入病历表单并核对保存", systemImage: "arrow.right.circle.fill")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                            }
+                            .concenterPrimaryButton()
+                        }
+                        .padding(16)
+                        .concenterGlassCard(tint: .green)
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle("拍照识别病历")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            #if os(iOS)
+            .fullScreenCover(isPresented: $showingCamera) {
+                MedicalRecordCameraPicker { image in
+                    images.append(image)
+                    parsedResult = nil
+                    error = nil
+                }
+                .ignoresSafeArea()
+            }
+            .onChange(of: selectedPhotoItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                Task {
+                    var loaded: [UIImage] = []
+                    for item in newItems {
+                        if let data = try? await item.loadTransferable(type: Data.self),
+                           let uiImage = UIImage(data: data) {
+                            loaded.append(uiImage)
+                        }
+                    }
+                    await MainActor.run {
+                        images.append(contentsOf: loaded)
+                        selectedPhotoItems = []
+                        parsedResult = nil
+                        error = nil
+                    }
+                }
+            }
+            #elseif os(macOS)
+            .fileImporter(isPresented: $showingImageImporter, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+                if let urls = try? result.get() {
+                    for url in urls {
+                        let access = url.startAccessingSecurityScopedResource()
+                        defer { if access { url.stopAccessingSecurityScopedResource() } }
+                        if let img = NSImage(contentsOf: url) {
+                            images.append(img)
+                        }
+                    }
+                    parsedResult = nil
+                    error = nil
+                }
+            }
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private func previewRow(_ label: String, _ value: String) -> some View {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(trimmed)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(4)
+            }
+        }
+    }
+
+    private func runOCR() async {
+        guard !images.isEmpty else { return }
+        isRecognizing = true
+        error = nil
+        defer { isRecognizing = false }
+        do {
+            let parsed = try await MedicalRecordOCRService.recognize(images: images)
+            parsedResult = parsed
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+#if os(iOS)
+private struct MedicalRecordCameraPicker: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    var onCapture: (UIImage) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.cameraCaptureMode = .photo
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: MedicalRecordCameraPicker
+        init(parent: MedicalRecordCameraPicker) { self.parent = parent }
+
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let image = info[.originalImage] as? UIImage {
+                parent.onCapture(image)
+            }
+            parent.dismiss()
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.dismiss()
+        }
+    }
+}
+#endif
