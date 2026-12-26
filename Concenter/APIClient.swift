@@ -525,19 +525,19 @@ enum CaseCSVImporter {
     static let fields = ["日期", "时间", "科室", "主诉", "诊断", "配药名录", "医院名称", "医师"]
     static func importCSV(_ data: Data, into context: ModelContext) throws -> Int {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else {
-            throw APIError.server("无法读取病例 CSV 编码")
+            throw APIError.server("无法读取病历 CSV 编码")
         }
         let rows = CSVDrugImporter.parse(text.replacingOccurrences(of: "\u{FEFF}", with: ""))
-        return try importRows(rows, sourceLabel: "病例 CSV", into: context)
+        return try importRows(rows, sourceLabel: "病历 CSV", into: context)
     }
 
     static func importXLSX(_ data: Data, into context: ModelContext) throws -> Int {
         let rows = try XLSXExtractor(data: data).rows()
-        return try importRows(rows, sourceLabel: "病例 XLSX", into: context)
+        return try importRows(rows, sourceLabel: "病历 XLSX", into: context)
     }
 
     private static func importRows(_ rows: [[String]], sourceLabel: String, into context: ModelContext) throws -> Int {
-        guard let headers = rows.first, rows.count > 1 else { throw APIError.server("病例文件没有数据行") }
+        guard let headers = rows.first, rows.count > 1 else { throw APIError.server("病历文件没有数据行") }
         func normalize(_ value: String) -> String {
             value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 .replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
@@ -986,7 +986,7 @@ enum XLSXTemplateGenerator {
             ["2026-12-01", "09:30", "呼吸内科", "咳嗽、鼻塞 3 天", "过敏性鼻炎", "布地奈德鼻喷雾剂 1支；咪唑斯汀缓释片 1盒", "示例第一人民医院", "张医生"],
             ["2026-12-08", "14:15", "精神心理科", "注意力难以集中复诊", "ADHD 复诊", "盐酸哌甲酯缓释片 18mg 1盒", "示例精神卫生中心", "李医生"]
         ]
-        return writeTemplate(filename: "病例导入模板.xlsx", sheetName: "病例导入模板", headers: headers, rows: rows)
+        return writeTemplate(filename: "病历导入模板.xlsx", sheetName: "病历导入模板", headers: headers, rows: rows)
     }
 
     private static func writeTemplate(filename: String, sheetName: String, headers: [String], rows: [[String]]) -> URL? {

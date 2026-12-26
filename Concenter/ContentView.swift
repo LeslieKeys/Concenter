@@ -131,7 +131,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .common: "用药"
         case .concentration: "曲线"
         case .drugs: "药品库"
-        case .records: "病例"
+        case .records: "病历"
         case .profile: "我的"
         }
     }
@@ -2603,189 +2603,6 @@ struct DrugImporterView: View {
     }
 }
 
-struct CaseRecordsView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Query(sort: \LocalCaseRecord.date, order: .reverse) private var records: [LocalCaseRecord]
-    @State private var search = ""
-    @State private var showingAdd = false
-    @State private var editingRecord: LocalCaseRecord?
-    @State private var showingImport = false
-    @State private var templateURL: URL?
-    @State private var error: String?
-    @State private var importStatus: String?
-
-    private var filteredRecords: [LocalCaseRecord] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return records }
-        return records.filter { r in
-            r.diagnosis.localizedCaseInsensitiveContains(query) ||
-            r.department.localizedCaseInsensitiveContains(query) ||
-            r.hospital.localizedCaseInsensitiveContains(query) ||
-            r.chiefComplaint.localizedCaseInsensitiveContains(query) ||
-            r.prescriptions.localizedCaseInsensitiveContains(query) ||
-            r.physician.localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    var body: some View {
-        List {
-            if filteredRecords.isEmpty {
-                ContentUnavailableView(
-                    records.isEmpty ? "暂无病例" : "没有匹配的病例",
-                    systemImage: "cross.case",
-                    description: Text(records.isEmpty ? "点右上角的加号，记录一次就诊或导入表格。" : "尝试更换搜索关键词。")
-                )
-            }
-            ForEach(filteredRecords) { record in
-                Button {
-                    editingRecord = record
-                } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(record.date.formatted(date: .abbreviated, time: .omitted) + (record.time.isEmpty ? "" : " · " + record.time)).font(.headline)
-                        Text([record.hospital, record.department, record.physician].filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
-                        if !record.chiefComplaint.isEmpty { Text("主诉：\(record.chiefComplaint)") }
-                        if !record.diagnosis.isEmpty { Text("诊断：\(record.diagnosis)") }
-                        if !record.prescriptions.isEmpty { Text("配药：\(record.prescriptions)") }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .foregroundStyle(.primary)
-                .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                    Button("编辑", systemImage: "pencil") { editingRecord = record }.tint(.blue)
-                }
-                .swipeActions { Button("删除", role: .destructive) {
-                    modelContext.delete(record)
-                    do { try modelContext.save() }
-                    catch { modelContext.rollback(); self.error = error.localizedDescription }
-                } }
-            }
-            if let error { Text(error).foregroundStyle(.red) }
-            if let importStatus { Text(importStatus).font(.caption).foregroundStyle(.secondary) }
-        }
-        .nativeGroupedListStyle()
-        .searchable(text: $search, prompt: "诊断、科室、医院、主诉或配药")
-        .navigationTitle("就诊病例")
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    Button("导入病例 CSV / XLSX", systemImage: "square.and.arrow.down") { showingImport = true }
-                    if let templateURL {
-                        ShareLink(item: templateURL) {
-                            Label("导出病例 XLSX 模板", systemImage: "square.and.arrow.up")
-                        }
-                    }
-                } label: {
-                    Label("导入与模板", systemImage: "square.and.arrow.down")
-                }
-                Button { showingAdd = true } label: { Label("添加病例", systemImage: "plus") }
-            }
-        }
-        .onAppear {
-            if templateURL == nil { templateURL = XLSXTemplateGenerator.caseTemplateURL() }
-        }
-        .sheet(isPresented: $showingAdd) { CaseEditorView { } }
-        .sheet(item: $editingRecord) { record in CaseEditorView(existingRecord: record) { } }
-        .fileImporter(isPresented: $showingImport, allowedContentTypes: [.commaSeparatedText, .plainText, UTType(filenameExtension: "xlsx") ?? .data], allowsMultipleSelection: false, onCompletion: importCases)
-    }
-
-    private func importCases(_ result: Result<[URL], Error>) {
-        do {
-            guard let url = try result.get().first else { throw APIError.server("未选择病例导入文件") }
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
-            let data = try Data(contentsOf: url)
-            let count: Int
-            if url.pathExtension.lowercased() == "xlsx" {
-                count = try CaseCSVImporter.importXLSX(data, into: modelContext)
-            } else {
-                count = try CaseCSVImporter.importCSV(data, into: modelContext)
-            }
-            importStatus = "已导入 \(count) 条病例"
-            error = nil
-        } catch { self.error = error.localizedDescription }
-    }
-}
-
-struct CaseEditorView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.modelContext) private var modelContext
-    var existingRecord: LocalCaseRecord? = nil
-    var onSave: () -> Void
-    @State private var date = Date.now
-    @State private var time = Date.now
-    @State private var department = ""
-    @State private var chiefComplaint = ""
-    @State private var diagnosis = ""
-    @State private var prescriptions = ""
-    @State private var hospital = ""
-    @State private var physician = ""
-    @State private var error: String?
-
-    private var isEditing: Bool { existingRecord != nil }
-
-    init(existingRecord: LocalCaseRecord? = nil, onSave: @escaping () -> Void) {
-        self.existingRecord = existingRecord
-        self.onSave = onSave
-        if let record = existingRecord {
-            _date = State(initialValue: record.date)
-            let parts = record.time.split(separator: ":").compactMap { Int($0) }
-            if parts.count == 2,
-               let parsed = Calendar.current.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: record.date) {
-                _time = State(initialValue: parsed)
-            }
-            _department = State(initialValue: record.department)
-            _chiefComplaint = State(initialValue: record.chiefComplaint)
-            _diagnosis = State(initialValue: record.diagnosis)
-            _prescriptions = State(initialValue: record.prescriptions)
-            _hospital = State(initialValue: record.hospital)
-            _physician = State(initialValue: record.physician)
-        }
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                DatePicker("日期", selection: $date, displayedComponents: .date)
-                DatePicker("时间", selection: $time, displayedComponents: .hourAndMinute)
-                TextField("科室", text: $department)
-                TextField("主诉", text: $chiefComplaint, axis: .vertical).lineLimit(2...5)
-                TextField("诊断", text: $diagnosis, axis: .vertical).lineLimit(2...5)
-                TextField("配药名录", text: $prescriptions, axis: .vertical).lineLimit(2...5)
-                TextField("医院名称", text: $hospital)
-                TextField("医师", text: $physician)
-                if let error { Text(error).foregroundStyle(.red) }
-            }
-            .navigationTitle(isEditing ? "编辑病例" : "手动添加病例")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
-            }
-        }
-    }
-
-    private func save() {
-        let calendar = Calendar.current
-        let components = calendar.dateComponents([.hour, .minute], from: time)
-        let timeString = String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
-        if let record = existingRecord {
-            record.date = date
-            record.time = timeString
-            record.department = department
-            record.chiefComplaint = chiefComplaint
-            record.diagnosis = diagnosis
-            record.prescriptions = prescriptions
-            record.hospital = hospital
-            record.physician = physician
-        } else {
-            modelContext.insert(LocalCaseRecord(date: date, time: timeString, department: department,
-                chiefComplaint: chiefComplaint, diagnosis: diagnosis, prescriptions: prescriptions,
-                hospital: hospital, physician: physician))
-        }
-        do { try modelContext.save(); onSave(); dismiss() }
-        catch { modelContext.rollback(); self.error = error.localizedDescription }
-    }
-}
-
 struct ProfileView: View {
     @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     @Query private var localSchedules: [LocalSchedule]
@@ -2978,7 +2795,7 @@ struct SyncSettingsView: View {
                 TextField("用户名", text: $webDAVUsername)
                 SecureField("密码 / 应用专用密码", text: $webDAVPassword)
                 TextField("远程文件路径", text: $remotePath)
-                Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、部分设置及说明书 PDF；病例不会同步。")
+                Text("支持标准 WebDAV。建议使用 HTTPS 和专用应用密码。同步文件包含药品、提醒、打卡、部分设置及说明书 PDF；病历不会同步。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 WebDAV 设置") { saveWebDAV() }
                 Toggle("每天自动同步 WebDAV", isOn: $webDAVAutoSyncEnabled)
@@ -3010,7 +2827,7 @@ struct SyncSettingsView: View {
                 Button(role: .destructive) { showingOverwriteConfirmation = true } label: {
                     Label("从 WebDAV 覆盖恢复本机", systemImage: "arrow.down.doc")
                 }.disabled(syncCoordinator.isSyncing || !hasSavedWebDAVConfig)
-                Text("“从 WebDAV 读取”仅下载远端数据，不会上传或改写远端文件；覆盖恢复会保留本机就诊病例。")
+                Text("“从 WebDAV 读取”仅下载远端数据，不会上传或改写远端文件；覆盖恢复会保留本机就诊病历。")
                     .font(.caption).foregroundStyle(.secondary)
                 if let last = preference?.lastSyncedAt {
                     LabeledContent("上次 WebDAV 同步", value: last.formatted(date: .abbreviated, time: .shortened))
@@ -3027,7 +2844,7 @@ struct SyncSettingsView: View {
                     #if os(iOS) || os(visionOS)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     #endif
-                Text("模型：DeepSeek Flash（deepseek-flash）。API Key 保存在系统钥匙串；用于自动分析药物相互作用及按需将说明书药代动力学生成定制曲线，病例不会发送到 DeepSeek。AI 输出仅供参考，不能替代医生或药师判断。")
+                Text("模型：DeepSeek Flash（deepseek-flash）。API Key 保存在系统钥匙串；用于自动分析药物相互作用及按需将说明书药代动力学生成定制曲线，病历不会发送到 DeepSeek。AI 输出仅供参考，不能替代医生或药师判断。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("保存 DeepSeek API Key") { saveDeepSeekKey() }
                 Button { Task { await testDeepSeek() } } label: {
@@ -3045,7 +2862,7 @@ struct SyncSettingsView: View {
             }
             Button("取消", role: .cancel) { }
         } message: {
-            Text("将使用 WebDAV 远端备份覆盖本机的药品、用药计划、服药打卡及说明书 PDF；本机就诊病例与 WebDAV 远端文件不会被修改。")
+            Text("将使用 WebDAV 远端备份覆盖本机的药品、用药计划、服药打卡及说明书 PDF；本机就诊病历与 WebDAV 远端文件不会被修改。")
         }
         .task {
             didLoadPreferences = false
@@ -3178,7 +2995,7 @@ struct LocalDataStatsView: View {
                     if snapshot.otherLogCount > 0 {
                         LabeledContent("其他状态打卡", value: "\(snapshot.otherLogCount) 条")
                     }
-                    LabeledContent("就诊病例（仅本机）", value: "\(snapshot.caseRecordCount) 条")
+                    LabeledContent("就诊病历（仅本机）", value: "\(snapshot.caseRecordCount) 条")
                     LabeledContent("有效记录合计") {
                         Text("\(snapshot.activeRecordTotal) 条")
                             .fontWeight(.semibold)
@@ -3243,7 +3060,7 @@ struct DataPrivacyView: View {
         List {
             Section("本机数据") {
                 Label("数据默认保存在本机", systemImage: "iphone.gen3")
-                Text("提醒、药品、打卡记录和病例默认保存在此设备。未开启自动同步时，应用不会自动上传数据。")
+                Text("提醒、药品、打卡记录和病历默认保存在此设备。未开启自动同步时，应用不会自动上传数据。")
                     .font(.subheadline).foregroundStyle(.secondary)
                 NavigationLink {
                     LocalDataStatsView()
@@ -3252,7 +3069,7 @@ struct DataPrivacyView: View {
                 }
             }
             Section("WebDAV 同步") {
-                Text("配置 WebDAV 后，你可以手动同步、只读拉取，或开启“每天自动同步 WebDAV”（按尽力而为策略在设定时间后触发，不保证后台准点执行）。药品、提醒、打卡、通知开关及说明书 PDF 会上传到你配置的服务器；病例不会同步。建议使用 HTTPS 和专用应用密码。")
+                Text("配置 WebDAV 后，你可以手动同步、只读拉取，或开启“每天自动同步 WebDAV”（按尽力而为策略在设定时间后触发，不保证后台准点执行）。药品、提醒、打卡、通知开关及说明书 PDF 会上传到你配置的服务器；病历不会同步。建议使用 HTTPS 和专用应用密码。")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Label("WebDAV 密码保存在系统钥匙串", systemImage: "key.horizontal")
             }
@@ -3851,7 +3668,7 @@ struct OnboardingView: View {
                         .foregroundStyle(.teal)
                     Text("Concenter 用药管理")
                         .font(.title2.bold())
-                    Text("本地优先的个人用药提醒、血药浓度模拟与病例记录工具。")
+                    Text("本地优先的个人用药提醒、血药浓度模拟与病历记录工具。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -3863,8 +3680,8 @@ struct OnboardingView: View {
                               detail: "管理长期常用药与单日临时用药，支持补打卡与精准取消。")
                 onboardingRow(icon: "chart.xyaxis.line", title: "浓度曲线与 DeepSeek 定制",
                               detail: "支持左右滑动浏览前后 7 天浓度曲线，并可将说明书药代动力学发送给 DeepSeek 定制专属曲线。")
-                onboardingRow(icon: "doc.richtext", title: "药品库、说明书 PDF 与病例",
-                              detail: "支持 CSV/XLSX 导入药品与病例、批量导入及内置查看说明书 PDF。")
+                onboardingRow(icon: "doc.richtext", title: "药品库、说明书 PDF 与病历",
+                              detail: "支持 CSV/XLSX 导入药品与病历、批量导入及内置查看说明书 PDF。")
                 onboardingRow(icon: "lock.shield", title: "本机优先与 WebDAV 同步",
                               detail: "所有数据默认仅保存在本机，密码与 API Key 存储在系统钥匙串。")
             }

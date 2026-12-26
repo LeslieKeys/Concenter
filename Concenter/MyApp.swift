@@ -46,7 +46,7 @@ import SwiftData
                     Button("清除本机数据并重新开始", role: .destructive) { showingResetConfirmation = true }
                         .confirmationDialog("确定清除本机数据？", isPresented: $showingResetConfirmation, titleVisibility: .visible) {
                             Button("清除并重新开始", role: .destructive) { resetStore() }
-                        } message: { Text("此操作会删除本机药品、提醒、打卡和病例记录，且无法撤销。WebDAV 数据不受影响。") }
+                        } message: { Text("此操作会删除本机药品、提醒、打卡和病历记录，且无法撤销。WebDAV 数据不受影响。") }
                 }
             }
         }
