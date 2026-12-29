@@ -356,7 +356,7 @@ struct CalendarView: View {
                                 Button {
                                     showingBatchTakeConfirm = true
                                 } label: {
-                                    Label("一键全服(\(untakenToday.count))", systemImage: "checkmark.circle.badge.checkmark")
+                                    Label("一键全服(\(untakenToday.count))", systemImage: "checkmark.circle.fill")
                                         .font(.caption.weight(.semibold))
                                 }
                                 .concenterPrimaryButton()
@@ -519,7 +519,7 @@ struct CalendarView: View {
                 }
                 .help("扫描商品条码快速入库")
                 Menu {
-                    Button("添加长期提醒", systemImage: "bell.badge.plus") {
+                    Button("添加长期提醒", systemImage: "bell.badge.fill") {
                         showingAdd = true
                     }
                     Button("添加当日临时用药", systemImage: "calendar.badge.plus") {

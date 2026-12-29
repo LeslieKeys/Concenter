@@ -612,7 +612,7 @@ struct CaseDetailView: View {
                             Button {
                                 showingAddReminder = true
                             } label: {
-                                Label("设提醒", systemImage: "bell.badge.plus")
+                                Label("设提醒", systemImage: "bell.badge.fill")
                                     .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.bordered)

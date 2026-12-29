@@ -85,7 +85,7 @@ final class WatchSyncManager: NSObject {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated else { return }
-        guard session.isPaired else { return }
+        guard session.isPaired, session.isWatchAppInstalled else { return }
         guard let data = encodedSnapshot(context: context) else { return }
 
         // Always update ApplicationContext (works even if isWatchAppInstalled reports false under sideloading)
@@ -221,7 +221,11 @@ final class WatchSyncManager: NSObject {
 
         let updatedData = encodedSnapshot(context: context)
         #if os(iOS)
-        if let updatedData, WCSession.isSupported(), WCSession.default.activationState == .activated {
+        if let updatedData,
+           WCSession.isSupported(),
+           WCSession.default.activationState == .activated,
+           WCSession.default.isPaired,
+           WCSession.default.isWatchAppInstalled {
             try? WCSession.default.updateApplicationContext([
                 "snapshot": updatedData,
                 "updatedAt": Date.now.timeIntervalSince1970
