@@ -32,12 +32,14 @@ struct SyncLog: Codable {
     var drugID: Int? = nil
     var dosage: String? = nil
     var snapshotInferred: Bool? = nil
+    var stockDeducted: Double? = nil
 }
 struct SyncPreferences: Codable {
     var notificationsEnabled: Bool; var remindersSyncEnabled: Bool; var updatedAt: Date
 }
 struct SyncTraceRecord: Codable {
     var traceCode: String
+    var productCode: String? = nil
     var drugID: Int?
     var drugName: String
     var specification: String
@@ -390,7 +392,7 @@ enum WebDAVSyncService {
         }
         let syncTraces = traceRecords.map {
             SyncTraceRecord(
-                traceCode: $0.traceCode, drugID: $0.drugID, drugName: $0.drugName,
+                traceCode: $0.traceCode, productCode: $0.productCode, drugID: $0.drugID, drugName: $0.drugName,
                 specification: $0.specification, pkgSpec: $0.pkgSpec, addedQuantity: $0.addedQuantity,
                 unit: $0.unit, batchNo: $0.batchNo, produceDate: $0.produceDate, expireDate: $0.expireDate,
                 factoryName: $0.factoryName, approvalNumber: $0.approvalNumber, source: $0.source,
@@ -401,7 +403,7 @@ enum WebDAVSyncService {
             schedules: schedules.map { SyncSchedule(id: $0.id, drugID: $0.drugID, drugName: $0.drugName, specification: $0.specification,
                 dosage: $0.dosage, reminderTime: $0.reminderTime, weekdays: $0.weekdays, icon: $0.icon,
                  isArchived: $0.isArchived, notificationEnabled: $0.notificationEnabled, startDate: $0.startDate, endDate: $0.endDate, updatedAt: $0.updatedAt, deletedAt: $0.deletedAt) },
-            logs: logs.map { SyncLog(id: $0.id, scheduleID: $0.scheduleID, actualTime: $0.actualTime, status: $0.status, updatedAt: $0.updatedAt, drugID: $0.drugID, dosage: $0.dosage, snapshotInferred: $0.snapshotInferred) },
+            logs: logs.map { SyncLog(id: $0.id, scheduleID: $0.scheduleID, actualTime: $0.actualTime, status: $0.status, updatedAt: $0.updatedAt, drugID: $0.drugID, dosage: $0.dosage, snapshotInferred: $0.snapshotInferred, stockDeducted: $0.stockDeducted) },
             preferences: SyncPreferences(notificationsEnabled: preferences.notificationsEnabled, remindersSyncEnabled: preferences.remindersSyncEnabled, updatedAt: preferences.effectiveNotificationsUpdatedAt), pdfs: [:], traceRecords: syncTraces)
         return (package, localPDFPaths)
     }
@@ -463,31 +465,75 @@ enum WebDAVSyncService {
         let remoteTraces = remote.traceRecords ?? []
         let traceRecords = newer(localTraces, remoteTraces, id: { $0.traceCode }, date: \.updatedAt)
 
-        // Preserve concurrent stock-in / batch-delete deltas from the non-winning side so two devices
-        // scanning new boxes concurrently never lose one side's stock increment.
+        // Preserve concurrent stock-in, batch-edit/delete, and intake check-in deltas from the non-winning side
+        // so two devices operating offline never overwrite one side's stock changes.
         let localTracesByCode = Dictionary(localTraces.map { ($0.traceCode, $0) }, uniquingKeysWith: { first, _ in first })
         let remoteTracesByCode = Dictionary(remoteTraces.map { ($0.traceCode, $0) }, uniquingKeysWith: { first, _ in first })
+        let localLogsByID = Dictionary(local.logs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let remoteLogsByID = Dictionary(remote.logs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let schedulesByID = Dictionary(schedules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
         for idx in drugs.indices where drugs[idx].deletedAt == nil {
             let drugID = drugs[idx].id
             guard let localDrug = localDrugsByID[drugID], let remoteDrug = remoteDrugsByID[drugID] else { continue }
             let remoteWon = remoteDrug.updatedAt > localDrug.updatedAt
+            let winnerDrug = remoteWon ? remoteDrug : localDrug
+            let loserDrug = remoteWon ? localDrug : remoteDrug
+            let winnerHasTraceList = (remoteWon ? remote.traceRecords : local.traceRecords) != nil
             let winnerTraces = remoteWon ? remoteTracesByCode : localTracesByCode
             let loserTraces = remoteWon ? localTracesByCode : remoteTracesByCode
+            let winnerLogs = remoteWon ? remoteLogsByID : localLogsByID
+            let loserLogs = remoteWon ? localLogsByID : remoteLogsByID
 
-            var delta: Double = 0
+            var traceDelta: Double = 0
             for (code, loserRecord) in loserTraces where loserRecord.drugID == drugID {
                 if let winnerRecord = winnerTraces[code] {
                     if winnerRecord.deletedAt == nil, loserRecord.deletedAt != nil, loserRecord.updatedAt > winnerRecord.updatedAt {
-                        delta -= loserRecord.addedQuantity
+                        traceDelta -= winnerRecord.addedQuantity
+                    } else if winnerRecord.deletedAt == nil, loserRecord.deletedAt == nil, loserRecord.updatedAt > winnerRecord.updatedAt {
+                        traceDelta += (loserRecord.addedQuantity - winnerRecord.addedQuantity)
                     }
                 } else if loserRecord.deletedAt == nil {
-                    delta += loserRecord.addedQuantity
+                    // If winner came from an older package without traceRecords, only apply batches scanned after winner's snapshot.
+                    if winnerHasTraceList || loserRecord.scannedAt > winnerDrug.updatedAt {
+                        traceDelta += loserRecord.addedQuantity
+                    }
                 }
             }
-            if abs(delta) > 0.0001 {
+
+            var logDelta: Double = 0
+            let hasStockTracking = (drugs[idx].remainingStock != nil) || (loserDrug.remainingStock != nil && abs(traceDelta) > 0.0001)
+            if hasStockTracking {
+                for (logID, loserLog) in loserLogs {
+                    let resolvedDrugID = loserLog.drugID ?? schedulesByID[loserLog.scheduleID]?.drugID
+                    guard resolvedDrugID == drugID else { continue }
+                    if let winnerLog = winnerLogs[logID] {
+                        if winnerLog.status == LocalIntakeLog.statusTaken,
+                           loserLog.status == LocalIntakeLog.statusCancelled,
+                           loserLog.updatedAt > winnerLog.updatedAt {
+                            let restored = winnerLog.stockDeducted
+                                ?? loserLog.stockDeducted
+                                ?? StockTracker.doseUnits(from: loserLog.dosage ?? winnerLog.dosage ?? schedulesByID[loserLog.scheduleID]?.dosage)
+                                ?? 0
+                            logDelta += restored
+                        }
+                    } else if loserLog.status == LocalIntakeLog.statusTaken, loserDrug.remainingStock != nil {
+                        let deducted = loserLog.stockDeducted
+                            ?? StockTracker.doseUnits(from: loserLog.dosage ?? schedulesByID[loserLog.scheduleID]?.dosage)
+                            ?? 0
+                        logDelta -= deducted
+                    }
+                }
+            }
+
+            let totalDelta = traceDelta + logDelta
+            if abs(totalDelta) > 0.0001, hasStockTracking {
                 let base = (drugs[idx].remainingStock?.isFinite == true) ? (drugs[idx].remainingStock ?? 0) : 0
-                drugs[idx].remainingStock = max(0, ((base + delta) * 100).rounded() / 100)
+                drugs[idx].remainingStock = max(0, ((base + totalDelta) * 100).rounded() / 100)
                 drugs[idx].updatedAt = max(drugs[idx].updatedAt, .now)
+                if drugs[idx].packSize == nil { drugs[idx].packSize = loserDrug.packSize }
+                if (drugs[idx].stockUnit ?? "").isEmpty { drugs[idx].stockUnit = loserDrug.stockUnit }
+                if (drugs[idx].drugCode ?? "").isEmpty { drugs[idx].drugCode = loserDrug.drugCode }
             }
         }
 
@@ -593,6 +639,11 @@ enum WebDAVSyncService {
             if incomingIsNewer {
                 log.scheduleID = item.scheduleID; log.actualTime = item.actualTime
                 log.status = item.status; log.updatedAt = item.updatedAt
+                if let deducted = item.stockDeducted {
+                    log.stockDeducted = deducted
+                }
+            } else if log.stockDeducted == nil, let deducted = item.stockDeducted {
+                log.stockDeducted = deducted
             }
             if let dosage = item.dosage, log.dosage == nil || log.snapshotInferred == true || incomingIsNewer {
                 log.dosage = dosage; log.drugID = item.drugID; log.snapshotInferred = item.snapshotInferred
@@ -604,6 +655,7 @@ enum WebDAVSyncService {
             for item in incomingTraces {
                 if let existing = currentTraces.first(where: { $0.traceCode == item.traceCode }) {
                     if existing.updatedAt >= item.updatedAt { continue }
+                    existing.productCode = item.productCode
                     existing.drugID = item.drugID
                     existing.drugName = item.drugName
                     existing.specification = item.specification
@@ -621,7 +673,7 @@ enum WebDAVSyncService {
                     existing.deletedAt = item.deletedAt
                 } else {
                     let record = LocalTraceRecord(
-                        traceCode: item.traceCode, drugID: item.drugID, drugName: item.drugName,
+                        traceCode: item.traceCode, productCode: item.productCode, drugID: item.drugID, drugName: item.drugName,
                         specification: item.specification, pkgSpec: item.pkgSpec, addedQuantity: item.addedQuantity,
                         unit: item.unit, batchNo: item.batchNo, produceDate: item.produceDate, expireDate: item.expireDate,
                         factoryName: item.factoryName, approvalNumber: item.approvalNumber, source: item.source,
@@ -648,6 +700,7 @@ enum WebDAVSyncService {
         }
         for path in Set(filesToDelete) { try? FileManager.default.removeItem(atPath: path) }
         try? await ReminderService.refresh(context: context)
+        await MedicationLiveActivityManager.syncUpcoming(context: context)
         return downloadedPDFCount
     }
 
@@ -757,6 +810,7 @@ enum WebDAVSyncService {
             log.drugID = item.drugID
             log.dosage = item.dosage
             log.snapshotInferred = item.snapshotInferred
+            log.stockDeducted = item.stockDeducted
             if log.dosage == nil, let schedule = schedulesByID[log.scheduleID] {
                 log.capture(schedule, inferred: true)
             }
@@ -770,6 +824,7 @@ enum WebDAVSyncService {
         }
         for item in incomingTraces {
             if let existing = currentTraces.first(where: { $0.traceCode == item.traceCode }) {
+                existing.productCode = item.productCode
                 existing.drugID = item.drugID; existing.drugName = item.drugName
                 existing.specification = item.specification; existing.pkgSpec = item.pkgSpec
                 existing.addedQuantity = item.addedQuantity; existing.unit = item.unit
@@ -780,7 +835,7 @@ enum WebDAVSyncService {
                 existing.deletedAt = item.deletedAt
             } else {
                 let record = LocalTraceRecord(
-                    traceCode: item.traceCode, drugID: item.drugID, drugName: item.drugName,
+                    traceCode: item.traceCode, productCode: item.productCode, drugID: item.drugID, drugName: item.drugName,
                     specification: item.specification, pkgSpec: item.pkgSpec, addedQuantity: item.addedQuantity,
                     unit: item.unit, batchNo: item.batchNo, produceDate: item.produceDate, expireDate: item.expireDate,
                     factoryName: item.factoryName, approvalNumber: item.approvalNumber, source: item.source,
@@ -815,6 +870,7 @@ enum WebDAVSyncService {
             try? FileManager.default.removeItem(atPath: path)
         }
         try? await ReminderService.refresh(context: context)
+        await MedicationLiveActivityManager.syncUpcoming(context: context)
     }
 
     private static func resourceURL(base: URL, path: String) throws -> URL {

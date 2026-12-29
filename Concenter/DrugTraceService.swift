@@ -272,8 +272,12 @@ enum DrugBarcodeHelper {
         return "LOOSE-\(datePart)-\(suffix)"
     }
 
-    /// Extracts the original product barcode for display from a `BAR-<barcode>-<suffix>` record key.
-    nonisolated static func displayBarcode(from recordKey: String) -> String {
+    /// Extracts the original product barcode for display from a `BAR-<barcode>-<suffix>` record key
+    /// or returns an explicit `productCode` override if present.
+    nonisolated static func displayBarcode(from recordKey: String, productCode: String? = nil) -> String {
+        if let code = productCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+            return code
+        }
         if recordKey.hasPrefix("BAR-") {
             let parts = recordKey.split(separator: "-")
             if parts.count >= 3 {

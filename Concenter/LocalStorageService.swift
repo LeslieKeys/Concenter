@@ -10,6 +10,8 @@ struct LocalStorageSnapshot: Sendable {
     let takenLogCount: Int
     let cancelledLogCount: Int
     let otherLogCount: Int
+    let activeTraceCount: Int
+    let deletedTraceCount: Int
     let caseRecordCount: Int
     let instructionPDFCount: Int
     let orphanOrOtherFileCount: Int
@@ -20,10 +22,10 @@ struct LocalStorageSnapshot: Sendable {
 
     var totalBytes: Int64 { databaseBytes + pdfDirectoryBytes + orphanOrOtherFileBytes }
     var activeRecordTotal: Int {
-        activeDrugCount + activeScheduleCount + archivedScheduleCount + takenLogCount + otherLogCount + caseRecordCount
+        activeDrugCount + activeScheduleCount + archivedScheduleCount + takenLogCount + otherLogCount + activeTraceCount + caseRecordCount
     }
     var tombstoneRecordTotal: Int {
-        deletedDrugCount + deletedScheduleCount + cancelledLogCount
+        deletedDrugCount + deletedScheduleCount + cancelledLogCount + deletedTraceCount
     }
     var formattedTotalSize: String { Self.formatBytes(totalBytes) }
     var formattedDatabaseSize: String { Self.formatBytes(databaseBytes) }
@@ -71,6 +73,12 @@ enum LocalStorageService {
         let otherLogCount = try context.fetchCount(FetchDescriptor<LocalIntakeLog>(
             predicate: #Predicate { $0.status != takenStatus && $0.status != cancelledStatus }
         ))
+        let activeTraceCount = try context.fetchCount(FetchDescriptor<LocalTraceRecord>(
+            predicate: #Predicate { $0.deletedAt == nil }
+        ))
+        let deletedTraceCount = try context.fetchCount(FetchDescriptor<LocalTraceRecord>(
+            predicate: #Predicate { $0.deletedAt != nil }
+        ))
         let caseRecordCount = try context.fetchCount(FetchDescriptor<LocalCaseRecord>())
 
         // Fetch only active drugs that actually reference an instruction PDF path.
@@ -101,6 +109,8 @@ enum LocalStorageService {
             takenLogCount: takenLogCount,
             cancelledLogCount: cancelledLogCount,
             otherLogCount: otherLogCount,
+            activeTraceCount: activeTraceCount,
+            deletedTraceCount: deletedTraceCount,
             caseRecordCount: caseRecordCount,
             instructionPDFCount: fileMetrics.referencedPDFCount,
             orphanOrOtherFileCount: fileMetrics.otherFileCount,

@@ -101,9 +101,33 @@ import SwiftData
     }
 
     static func localDate(_ text: String, calendar: Calendar = .current) -> Date? {
-        let parts = text.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return nil }
-        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ".", with: "-")
+        let parts: [Int]
+        if normalized.count == 8, normalized.allSatisfy(\.isNumber),
+           let y = Int(normalized.prefix(4)),
+           let m = Int(normalized.dropFirst(4).prefix(2)),
+           let d = Int(normalized.suffix(2)) {
+            parts = [y, m, d]
+        } else {
+            let splitParts = normalized.split(separator: "-")
+            guard splitParts.count == 3 else { return nil }
+            let nums = splitParts.compactMap { Int($0) }
+            guard nums.count == 3 else { return nil }
+            parts = nums
+        }
+        guard (1970...2200).contains(parts[0]),
+              (1...12).contains(parts[1]),
+              (1...31).contains(parts[2]) else { return nil }
+        let comps = DateComponents(year: parts[0], month: parts[1], day: parts[2])
+        guard let date = calendar.date(from: comps) else { return nil }
+        // Verify round-trip components so invalid dates like 2027-02-31 never overflow into March.
+        let check = calendar.dateComponents([.year, .month, .day], from: date)
+        guard check.year == parts[0], check.month == parts[1], check.day == parts[2] else { return nil }
+        return date
     }
 }
 
@@ -187,6 +211,7 @@ import SwiftData
 
 @Model final class LocalTraceRecord {
     @Attribute(.unique) var traceCode: String
+    var productCode: String? = nil
     var drugID: Int?
     var drugName: String
     var specification: String
@@ -203,12 +228,13 @@ import SwiftData
     var updatedAt: Date
     var deletedAt: Date? = nil
 
-    init(traceCode: String, drugID: Int? = nil, drugName: String, specification: String = "",
+    init(traceCode: String, productCode: String? = nil, drugID: Int? = nil, drugName: String, specification: String = "",
          pkgSpec: String = "", addedQuantity: Double, unit: String = "",
          batchNo: String? = nil, produceDate: String? = nil, expireDate: String? = nil,
          factoryName: String? = nil, approvalNumber: String? = nil,
          source: String = "local", scannedAt: Date = .now, updatedAt: Date = .now) {
         self.traceCode = traceCode
+        self.productCode = productCode
         self.drugID = drugID
         self.drugName = drugName
         self.specification = specification

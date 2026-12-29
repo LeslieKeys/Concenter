@@ -28,12 +28,29 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
         uiViewController.setTorch(isTorchOn)
     }
 
-    final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    final class ScannerViewController: UIViewController {
+        private nonisolated final class MetadataRelay: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+            let onStringScanned: @Sendable (String) -> Void
+            init(onStringScanned: @escaping @Sendable (String) -> Void) {
+                self.onStringScanned = onStringScanned
+            }
+            func metadataOutput(
+                _ output: AVCaptureMetadataOutput,
+                didOutput metadataObjects: [AVMetadataObject],
+                from connection: AVCaptureConnection
+            ) {
+                guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+                      let value = readable.stringValue, !value.isEmpty else { return }
+                onStringScanned(value)
+            }
+        }
+
         var onCodeScanned: ((String) -> Void)?
         var onCameraError: ((String) -> Void)?
 
         private let session = AVCaptureSession()
         private let sessionQueue = DispatchQueue(label: "com.leslie.concenter.barcode.scanner")
+        private var metadataRelay: MetadataRelay?
         private var previewLayer: AVCaptureVideoPreviewLayer?
         private var isConfigured = false
         private var shouldScan = true
@@ -43,6 +60,11 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .black
+            metadataRelay = MetadataRelay { [weak self] code in
+                Task { @MainActor [weak self] in
+                    self?.handleDetectedCode(code)
+                }
+            }
             checkCameraAuthorizationAndSetup()
         }
 
@@ -101,6 +123,7 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
         }
 
         private func configureSession() {
+            let relay = self.metadataRelay
             sessionQueue.async { [weak self] in
                 guard let self, !self.isConfigured else { return }
                 self.session.beginConfiguration()
@@ -126,7 +149,7 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
                     return
                 }
                 self.session.addOutput(metadataOutput)
-                metadataOutput.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+                metadataOutput.setMetadataObjectsDelegate(relay, queue: DispatchQueue.main)
 
                 let desiredTypes: [AVMetadataObject.ObjectType] = [
                     .ean13, .ean8, .upce, .code128, .code39, .qr, .dataMatrix
@@ -163,14 +186,8 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
             }
         }
 
-        func metadataOutput(
-            _ output: AVCaptureMetadataOutput,
-            didOutput metadataObjects: [AVMetadataObject],
-            from connection: AVCaptureConnection
-        ) {
-            guard shouldScan,
-                  let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  let value = readable.stringValue, !value.isEmpty else { return }
+        private func handleDetectedCode(_ value: String) {
+            guard shouldScan, !value.isEmpty else { return }
             let now = Date()
             if value == lastScannedCode && now.timeIntervalSince(lastScannedAt) < 2.0 {
                 return
@@ -222,6 +239,7 @@ struct DrugTraceScanSheet: View {
     @State private var batchNoText = ""
     @State private var trackExpiry = true
     @State private var produceDatePicker: Date = Calendar.current.startOfDay(for: .now)
+    @State private var expireDatePicker: Date = Calendar.current.date(byAdding: .month, value: 24, to: Calendar.current.startOfDay(for: .now)) ?? .now
     @State private var shelfLifeValueText = "24"
     @State private var shelfLifeUnit: ShelfLifeUnit = .months
     @State private var produceDateText = ""
@@ -311,6 +329,7 @@ struct DrugTraceScanSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
             }
+            .concenterDismissableKeyboard()
             .navigationTitle(entryMode == .scan ? "扫码入库" : "散片 / 手动入库")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -658,28 +677,69 @@ struct DrugTraceScanSheet: View {
             }
 
             // Quantity & Unit
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(entryMode == .scan ? "本次入库数量（每盒装量）" : "散片 / 手动入库数量")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField(entryMode == .scan ? "如 14 或 30" : "如 6 或 0.5", text: $quantityText)
-                        #if os(iOS)
-                        .keyboardType(.decimalPad)
-                        #endif
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entryMode == .scan ? "本次入库数量（每盒装量）" : "散片 / 手动入库数量")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            TextField(entryMode == .scan ? "如 14 或 30" : "如 6 或 0.5", text: $quantityText)
+                                #if os(iOS)
+                                .keyboardType(.decimalPad)
+                                #endif
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            Button {
+                                adjustEnteredQuantity(by: -1)
+                            } label: {
+                                Image(systemName: "minus")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 32, height: 34)
+                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                adjustEnteredQuantity(by: 1)
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 32, height: 34)
+                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("单位")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        TextField("片/粒/袋", text: $unitText)
+                            .frame(width: 76)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("单位")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("片/粒/袋", text: $unitText)
-                        .frame(width: 84)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                if entryMode == .scan, let pack = selectedDrug?.packSize, pack > 0 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach([1, 2, 3], id: \.self) { boxes in
+                                let target = DrugBarcodeHelper.formatQuantity(pack * Double(boxes))
+                                let active = (quantityText.trimmingCharacters(in: .whitespacesAndNewlines) == target)
+                                Button("\(boxes)盒（\(target)\(unitText)）") {
+                                    quantityText = target
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(active ? Color.teal : Color.primary.opacity(0.06), in: Capsule())
+                                .foregroundStyle(active ? .white : .primary)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -708,7 +768,7 @@ struct DrugTraceScanSheet: View {
                             #if os(iOS)
                             .keyboardType(.numberPad)
                             #endif
-                            .frame(width: 72)
+                            .frame(width: 68)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -726,18 +786,30 @@ struct DrugTraceScanSheet: View {
                         }
                     }
 
-                    HStack(spacing: 10) {
-                        Text("有效期至")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        TextField("YYYY-MM-DD（自动计算或手填）", text: $expireDateText)
-                            #if os(iOS)
-                            .keyboardType(.numbersAndPunctuation)
-                            #endif
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach([12, 18, 24, 36], id: \.self) { months in
+                                let active = (shelfLifeUnit == .months && shelfLifeValueText == "\(months)")
+                                Button("\(months)个月") {
+                                    shelfLifeUnit = .months
+                                    shelfLifeValueText = "\(months)"
+                                    recalculateExpiryFromShelfLife()
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(active ? Color.teal : Color.primary.opacity(0.06), in: Capsule())
+                                .foregroundStyle(active ? .white : .primary)
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
+
+                    DatePicker("有效期至", selection: $expireDatePicker, displayedComponents: .date)
+                        .font(.subheadline)
+                        .onChange(of: expireDatePicker) { _, newDate in
+                            expireDateText = DrugBarcodeHelper.formatISODate(newDate)
+                        }
 
                     if let daysLeft = DrugBarcodeHelper.daysUntilExpiry(expireDate: expireDateText) {
                         HStack(spacing: 6) {
@@ -812,12 +884,21 @@ struct DrugTraceScanSheet: View {
         .concenterGlassCard(tint: .teal)
     }
 
+    private func adjustEnteredQuantity(by delta: Double) {
+        let current = Double(quantityText.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")) ?? 0
+        let next = max(0.5, ((current + delta) * 100).rounded() / 100)
+        quantityText = DrugBarcodeHelper.formatQuantity(next)
+    }
+
     private func recalculateExpiryFromShelfLife() {
         produceDateText = DrugBarcodeHelper.formatISODate(produceDatePicker)
         if let val = Int(shelfLifeValueText.trimmingCharacters(in: .whitespacesAndNewlines)),
            val > 0,
            let computed = DrugBarcodeHelper.calculateExpiryDate(from: produceDatePicker, value: val, unit: shelfLifeUnit) {
+            expireDatePicker = computed
             expireDateText = DrugBarcodeHelper.formatISODate(computed)
+        } else if expireDateText.isEmpty {
+            expireDateText = DrugBarcodeHelper.formatISODate(expireDatePicker)
         }
     }
 
@@ -899,7 +980,7 @@ struct DrugTraceScanSheet: View {
     }
 
     private func confirmStockIn() {
-        let cleanedQty = quantityText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedQty = quantityText.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
         guard let addedQty = Double(cleanedQty), addedQty.isFinite, addedQty > 0 else {
             saveError = "请输入大于 0 的有效入库数量。"
             return
@@ -914,7 +995,7 @@ struct DrugTraceScanSheet: View {
             ? (produceDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? DrugBarcodeHelper.formatISODate(produceDatePicker))
             : nil
         let effectiveExpireDate: String? = trackExpiry
-            ? expireDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ? (LocalSchedule.localDate(expireDateText).map { DrugBarcodeHelper.formatISODate($0) } ?? DrugBarcodeHelper.formatISODate(expireDatePicker))
             : nil
         let effectiveBatchNo: String? = batchNoText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? looseRemarkText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -972,6 +1053,7 @@ struct DrugTraceScanSheet: View {
 
         let record = LocalTraceRecord(
             traceCode: recordKey,
+            productCode: canonicalCode,
             drugID: targetDrug.id,
             drugName: targetDrug.displayName,
             specification: targetDrug.specification ?? newDrugSpec,
@@ -1038,6 +1120,7 @@ struct StockManagementView: View {
     @State private var scannerDrug: LocalDrug?
     @State private var editingStockDrug: LocalDrug?
     @State private var editingRecord: LocalTraceRecord?
+    @State private var deletingRecord: LocalTraceRecord?
     @State private var editStockValue = ""
     @State private var editThresholdValue = ""
     @State private var editPackSizeValue = ""
@@ -1143,6 +1226,27 @@ struct StockManagementView: View {
         }
         .sheet(item: $editingRecord) { record in
             StockRecordEditorSheet(record: record)
+        }
+        .confirmationDialog(
+            "删除这条入库批次记录？",
+            isPresented: Binding(get: { deletingRecord != nil }, set: { if !$0 { deletingRecord = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let record = deletingRecord {
+                Button("删除并回退库存（-\(DrugBarcodeHelper.formatQuantity(record.addedQuantity))\(record.unit)）", role: .destructive) {
+                    deleteStockRecord(record, adjustStock: true)
+                    deletingRecord = nil
+                }
+                Button("仅删除记录（保持当前库存）") {
+                    deleteStockRecord(record, adjustStock: false)
+                    deletingRecord = nil
+                }
+            }
+            Button("取消", role: .cancel) { deletingRecord = nil }
+        } message: {
+            if let record = deletingRecord {
+                Text("批次：\(record.drugName)（+\(DrugBarcodeHelper.formatQuantity(record.addedQuantity))\(record.unit)）。可选择同时扣减库存，或仅清理批次记录。")
+            }
         }
     }
 
@@ -1347,7 +1451,7 @@ struct StockManagementView: View {
                     .foregroundStyle(.green)
             }
             HStack(spacing: 8) {
-                Text(DrugBarcodeHelper.displayBarcode(from: record.traceCode))
+                Text(DrugBarcodeHelper.displayBarcode(from: record.traceCode, productCode: record.productCode))
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -1396,7 +1500,7 @@ struct StockManagementView: View {
                 Label("编辑批次与效期", systemImage: "pencil")
             }
             Button(role: .destructive) {
-                deleteStockRecord(record, adjustStock: true)
+                deletingRecord = record
             } label: {
                 Label("删除记录并回退库存", systemImage: "trash")
             }
@@ -1471,6 +1575,7 @@ struct StockManagementView: View {
                     }
                 }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle("调整库存")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -1481,9 +1586,18 @@ struct StockManagementView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        drug.remainingStock = Double(editStockValue.trimmingCharacters(in: .whitespacesAndNewlines))
-                        drug.lowStockThreshold = Double(editThresholdValue.trimmingCharacters(in: .whitespacesAndNewlines))
-                        drug.packSize = Double(editPackSizeValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let parseNonNeg: (String) -> Double? = { s in
+                            let c = s.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+                            guard let v = Double(c), v.isFinite else { return nil }
+                            return max(0, v)
+                        }
+                        drug.remainingStock = parseNonNeg(editStockValue)
+                        drug.lowStockThreshold = parseNonNeg(editThresholdValue)
+                        if let p = parseNonNeg(editPackSizeValue), p > 0 {
+                            drug.packSize = p
+                        } else if editPackSizeValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            drug.packSize = nil
+                        }
                         drug.stockUnit = editUnitValue.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                         drug.updatedAt = .now
                         try? context.save()
@@ -1608,6 +1722,7 @@ struct ProductBarcodePickerSheet: View {
                 Spacer()
             }
             .padding(16)
+            .concenterDismissableKeyboard()
             .navigationTitle("扫描商品条码")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -1642,6 +1757,7 @@ struct StockRecordEditorSheet: View {
 
     @State private var trackExpiry = true
     @State private var produceDatePicker: Date = Calendar.current.startOfDay(for: .now)
+    @State private var expireDatePicker: Date = Calendar.current.date(byAdding: .month, value: 24, to: Calendar.current.startOfDay(for: .now)) ?? .now
     @State private var shelfLifeValueText = ""
     @State private var shelfLifeUnit: ShelfLifeUnit = .months
     @State private var produceDateText = ""
@@ -1651,6 +1767,7 @@ struct StockRecordEditorSheet: View {
     @State private var pkgSpecText = ""
     @State private var factoryNameText = ""
     @State private var approvalNoText = ""
+    @State private var showingDeleteConfirm = false
     @State private var error: String?
 
     private var linkedDrug: LocalDrug? {
@@ -1743,15 +1860,28 @@ struct StockRecordEditorSheet: View {
                                 recalculateExpiryIfShelfLifeSet()
                             }
                         }
-                        HStack {
-                            Text("有效期至")
-                            Spacer()
-                            TextField("YYYY-MM-DD", text: $expireDateText)
-                                .multilineTextAlignment(.trailing)
-                                #if os(iOS)
-                                .keyboardType(.numbersAndPunctuation)
-                                #endif
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach([12, 18, 24, 36], id: \.self) { months in
+                                    let active = (shelfLifeUnit == .months && shelfLifeValueText == "\(months)")
+                                    Button("\(months)个月") {
+                                        shelfLifeUnit = .months
+                                        shelfLifeValueText = "\(months)"
+                                        recalculateExpiryIfShelfLifeSet()
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(active ? Color.teal : Color.primary.opacity(0.06), in: Capsule())
+                                    .foregroundStyle(active ? .white : .primary)
+                                    .buttonStyle(.plain)
+                                }
+                            }
                         }
+                        DatePicker("有效期至", selection: $expireDatePicker, displayedComponents: .date)
+                            .onChange(of: expireDatePicker) { _, newDate in
+                                expireDateText = DrugBarcodeHelper.formatISODate(newDate)
+                            }
                         if let daysLeft = DrugBarcodeHelper.daysUntilExpiry(expireDate: expireDateText) {
                             HStack(spacing: 6) {
                                 Image(systemName: daysLeft < 0 ? "exclamationmark.octagon.fill" : (daysLeft <= 30 ? "clock.badge.exclamationmark" : "bell.badge.fill"))
@@ -1788,21 +1918,11 @@ struct StockRecordEditorSheet: View {
 
                 Section {
                     Button(syncStockDelta && linkedDrug != nil ? "删除此入库批次并回退库存" : "删除此入库批次记录", role: .destructive) {
-                        if syncStockDelta,
-                           let drug = linkedDrug,
-                           let current = drug.remainingStock, current.isFinite {
-                            drug.remainingStock = max(0, ((current - record.addedQuantity) * 100).rounded() / 100)
-                            drug.updatedAt = .now
-                        }
-                        record.deletedAt = .now
-                        record.updatedAt = .now
-                        try? context.save()
-                        Task { try? await ReminderService.refresh(context: context) }
-                        onSaved?()
-                        dismiss()
+                        showingDeleteConfirm = true
                     }
                 }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle("编辑入库批次")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -1820,6 +1940,27 @@ struct StockRecordEditorSheet: View {
                     codeText = code
                 }
             }
+            .confirmationDialog("确认删除此入库批次？", isPresented: $showingDeleteConfirm, titleVisibility: .visible) {
+                Button(syncStockDelta && linkedDrug != nil ? "确认删除并回退库存" : "确认删除记录", role: .destructive) {
+                    if syncStockDelta,
+                       let drug = linkedDrug,
+                       let current = drug.remainingStock, current.isFinite {
+                        drug.remainingStock = max(0, ((current - record.addedQuantity) * 100).rounded() / 100)
+                        drug.updatedAt = .now
+                    }
+                    record.deletedAt = .now
+                    record.updatedAt = .now
+                    try? context.save()
+                    Task { try? await ReminderService.refresh(context: context) }
+                    onSaved?()
+                    dismiss()
+                }
+                Button("取消", role: .cancel) { }
+            } message: {
+                Text(syncStockDelta && linkedDrug != nil
+                     ? "将删除该入库批次，并从「\(record.drugName)」当前库存扣回 \(DrugBarcodeHelper.formatQuantity(record.addedQuantity))\(record.unit)。"
+                     : "将删除该入库批次记录（当前药品库存保持不变）。")
+            }
             .onAppear {
                 loadInitialValues()
             }
@@ -1829,7 +1970,7 @@ struct StockRecordEditorSheet: View {
     private func loadInitialValues() {
         quantityText = DrugBarcodeHelper.formatQuantity(record.addedQuantity)
         unitText = record.unit
-        let displayCode = DrugBarcodeHelper.displayBarcode(from: record.traceCode)
+        let displayCode = DrugBarcodeHelper.displayBarcode(from: record.traceCode, productCode: record.productCode)
         codeText = displayCode.hasPrefix("LOOSE-") ? (linkedDrug?.drugCode ?? "") : displayCode
         batchNoText = record.batchNo ?? ""
         pkgSpecText = record.pkgSpec
@@ -1845,6 +1986,9 @@ struct StockRecordEditorSheet: View {
         }
         if let exp = record.expireDate, !exp.isEmpty {
             expireDateText = exp
+            if let parsedExp = LocalSchedule.localDate(exp) {
+                expireDatePicker = parsedExp
+            }
             trackExpiry = true
             // Infer shelf life in months if both produceDate and expireDate are set
             if let prod = record.produceDate,
@@ -1867,11 +2011,12 @@ struct StockRecordEditorSheet: View {
               let computed = DrugBarcodeHelper.calculateExpiryDate(from: produceDatePicker, value: val, unit: shelfLifeUnit) else {
             return
         }
+        expireDatePicker = computed
         expireDateText = DrugBarcodeHelper.formatISODate(computed)
     }
 
     private func saveChanges() {
-        let cleanedQty = quantityText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedQty = quantityText.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
         guard let newQty = Double(cleanedQty), newQty.isFinite, newQty > 0 else {
             error = "请输入大于 0 的有效入库数量。"
             return
@@ -1881,10 +2026,19 @@ struct StockRecordEditorSheet: View {
         record.addedQuantity = newQty
         record.unit = unitText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? record.unit : unitText.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let canonicalCode = DrugBarcodeHelper.canonicalDrugCode(codeText)
+        if !canonicalCode.isEmpty {
+            record.productCode = canonicalCode
+            record.source = "barcode"
+        } else if !record.traceCode.hasPrefix("BAR-") {
+            record.productCode = nil
+        }
+
         if trackExpiry {
             record.produceDate = produceDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                 ?? DrugBarcodeHelper.formatISODate(produceDatePicker)
-            record.expireDate = expireDateText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            record.expireDate = LocalSchedule.localDate(expireDateText).map { DrugBarcodeHelper.formatISODate($0) }
+                ?? DrugBarcodeHelper.formatISODate(expireDatePicker)
         } else {
             record.produceDate = nil
             record.expireDate = nil

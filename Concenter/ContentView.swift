@@ -195,6 +195,8 @@ struct CalendarView: View {
     @State private var makeupRequest: MakeupCheckInRequest?
     @State private var makeupTime: Date = .now
     @State private var cancelRequest: CancelCheckInRequest?
+    @State private var showingBatchTakeConfirm = false
+    @State private var previewPDFDrug: LocalDrug?
 
     private var todaysSchedules: [LocalSchedule] {
         let weekday = Calendar.current.component(.weekday, from: selectedDate)
@@ -238,8 +240,9 @@ struct CalendarView: View {
         let activeByID = drugsByID
         return localTraceRecords.filter { record in
             guard record.deletedAt == nil, (record.isExpired || record.isExpiringSoon) else { return false }
-            if let drugID = record.drugID, let drug = activeByID[drugID], let stock = drug.remainingStock, stock <= 0 {
-                return false
+            if let drugID = record.drugID {
+                guard let drug = activeByID[drugID] else { return false }
+                if let stock = drug.remainingStock, stock <= 0 { return false }
             }
             return true
         }
@@ -339,7 +342,8 @@ struct CalendarView: View {
                 }
             }
             if !todaysSchedules.isEmpty {
-                let takenCount = todaysSchedules.filter { activeLog(for: $0) != nil }.count
+                let untakenToday = todaysSchedules.filter { activeLog(for: $0) == nil }
+                let takenCount = todaysSchedules.count - untakenToday.count
                 let allDone = takenCount == todaysSchedules.count
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
@@ -348,10 +352,20 @@ struct CalendarView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(allDone ? .green : .teal)
                             Spacer()
+                            if isToday && untakenToday.count >= 2 {
+                                Button {
+                                    showingBatchTakeConfirm = true
+                                } label: {
+                                    Label("一键全服(\(untakenToday.count))", systemImage: "checkmark.circle.badge.checkmark")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .concenterPrimaryButton()
+                                .controlSize(.mini)
+                            }
                             NavigationLink {
                                 AdherenceHistoryView()
                             } label: {
-                                Label("依从性与历史", systemImage: "chart.bar.fill")
+                                Label("依从性", systemImage: "chart.bar.fill")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.teal)
                             }
@@ -372,26 +386,45 @@ struct CalendarView: View {
                 ForEach(todaysSchedules) { item in
                     let active = activeLog(for: item)
                     let linkedDrug = item.drugID.flatMap { drugsByID[$0] }
+                    let hasPDF = InstructionPDFStore.resolveURL(linkedDrug?.instructionPDFURL) != nil
                     HStack(spacing: 12) {
-                        Image(systemName: DosageFormIcon.symbol(item.icon)).foregroundStyle(.teal).frame(width: 34, height: 34).background(.teal.opacity(0.1), in: Circle())
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(item.drugName).fontWeight(.semibold)
-                                if item.isSingleDay {
-                                    Text("仅当日").concenterTag(color: .teal)
-                                }
-                                if linkedDrug?.isLowStock == true {
-                                    Text("余药不足").concenterTag(color: .orange)
+                        Button {
+                            editingSchedule = item
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: DosageFormIcon.symbol(item.icon))
+                                    .foregroundStyle(.teal)
+                                    .frame(width: 34, height: 34)
+                                    .background(.teal.opacity(0.1), in: Circle())
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(item.drugName).fontWeight(.semibold).foregroundStyle(.primary)
+                                        if item.isSingleDay {
+                                            Text("仅当日").concenterTag(color: .teal)
+                                        }
+                                        if linkedDrug?.isLowStock == true {
+                                            Text("余药不足").concenterTag(color: .orange)
+                                        }
+                                        if hasPDF {
+                                            Image(systemName: "doc.richtext")
+                                                .font(.caption2)
+                                                .foregroundStyle(.teal)
+                                        }
+                                    }
+                                    Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    if let active {
+                                        let extraSuffix = active.count > 1 ? "（共 \(active.count) 次）" : ""
+                                        Label("已服 · \(active.latest.date.formatted(date: .omitted, time: .shortened))\(extraSuffix)", systemImage: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    }
                                 }
                             }
-                            Text("\(item.reminderTime) · \(item.dosage)\(item.specification.isEmpty ? "" : " · \(item.specification)")").font(.caption).foregroundStyle(.secondary)
-                            if let active {
-                                let extraSuffix = active.count > 1 ? "（共 \(active.count) 次）" : ""
-                                Label("已服 · \(active.latest.date.formatted(date: .omitted, time: .shortened))\(extraSuffix)", systemImage: "checkmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
-                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         Spacer()
                         if let active {
                             Button("取消打卡") { beginCancel(schedule: item, active: active) }
@@ -435,6 +468,11 @@ struct CalendarView: View {
                     .contextMenu {
                         Button("编辑提醒", systemImage: "pencil") {
                             editingSchedule = item
+                        }
+                        if let linkedDrug, InstructionPDFStore.resolveURL(linkedDrug.instructionPDFURL) != nil {
+                            Button("查看说明书 PDF", systemImage: "doc.richtext") {
+                                previewPDFDrug = linkedDrug
+                            }
                         }
                         #if os(iOS)
                         if isToday && active == nil && MedicationLiveActivityManager.isEnabled {
@@ -581,6 +619,30 @@ struct CalendarView: View {
                 Text("将取消“\(request.scheduleName)”在 \(request.date.formatted(date: .abbreviated, time: .omitted)) \(request.actualTime.formatted(date: .omitted, time: .shortened)) 的本次服药记录\(extraNote)，并同步更新浓度曲线。")
             }
         }
+        .confirmationDialog(
+            "一键完成今日剩余服药打卡？",
+            isPresented: $showingBatchTakeConfirm,
+            titleVisibility: .visible
+        ) {
+            let remaining = todaysSchedules.filter { activeLog(for: $0) == nil }
+            Button("确认全部打卡（\(remaining.count) 项）") {
+                let targetDate = selectedDate
+                let items = remaining
+                Task {
+                    for item in items {
+                        await take(item, on: targetDate, at: .now)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("将把今日尚未打卡的提醒按当前时间标记为已服，并自动扣减对应余药库存。")
+        }
+        .sheet(item: $previewPDFDrug) { drug in
+            if let pdfURL = InstructionPDFStore.resolveURL(drug.instructionPDFURL) {
+                InstructionPDFViewer(title: "\(drug.displayName) 说明书", fileURL: pdfURL)
+            }
+        }
         .refreshable { await load() }
         .task { await load() }
     }
@@ -597,6 +659,7 @@ struct CalendarView: View {
     }
 
     private func loadLogs() async {
+        guard modelContext.hasChanges else { return }
         do { try modelContext.save() }
         catch { self.error = error.localizedDescription }
     }
@@ -710,6 +773,7 @@ struct CalendarView: View {
             schedule.updatedAt = deletedAt
             try modelContext.save()
             try await ReminderService.refresh(context: modelContext)
+            await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
             error = nil
         } catch {
             modelContext.rollback()
@@ -781,11 +845,47 @@ private struct SingleDayMedicationSheet: View {
                             Button("更换") { self.selectedDrug = nil; search = "" }
                         }
                     } else {
+                        if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !quickPickDrugs.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("从药品库快速点选")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(quickPickDrugs) { drug in
+                                            Button {
+                                                selectedDrug = drug
+                                                customName = drug.name
+                                                specification = drug.specification ?? ""
+                                                if dosage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                    dosage = "1 \(inferredDoseUnit(for: drug))"
+                                                }
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: DosageFormIcon.symbol(drug.dosageForm))
+                                                        .font(.caption2)
+                                                    Text(drug.displayName)
+                                                        .font(.caption.weight(.medium))
+                                                }
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                                .foregroundStyle(.teal)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         ForEach(matchingDrugs) { drug in
                             Button {
                                 selectedDrug = drug
                                 customName = drug.name
                                 specification = drug.specification ?? ""
+                                if dosage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    dosage = "1 \(inferredDoseUnit(for: drug))"
+                                }
                                 search = ""
                             } label: {
                                 HStack {
@@ -811,10 +911,43 @@ private struct SingleDayMedicationSheet: View {
                     if selectedDrug == nil {
                         TextField("剂型（片剂、喷剂等，选填）", text: $customDosageForm)
                     }
-                    TextField("本次剂量（如 1 片、200 mg）", text: $dosage)
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("本次剂量（如 1 片、200 mg）", text: $dosage)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(dosagePresets, id: \.self) { preset in
+                                    let active = (dosage.trimmingCharacters(in: .whitespacesAndNewlines) == preset)
+                                    Button(preset) { dosage = preset }
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(active ? Color.teal : Color.primary.opacity(0.06), in: Capsule())
+                                        .foregroundStyle(active ? .white : .primary)
+                                        .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
                 }
                 Section("时间与提醒") {
                     DatePicker("服药时间", selection: $time, displayedComponents: .hourAndMinute)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Self.timePresets, id: \.label) { preset in
+                                Button(preset.label) {
+                                    if let updated = Calendar.current.date(bySettingHour: preset.hour, minute: preset.minute, second: 0, of: time) {
+                                        time = updated
+                                    }
+                                }
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.teal)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                     if !isFutureDay {
                         Toggle("保存并立即打卡", isOn: $logImmediately)
                     }
@@ -829,6 +962,7 @@ private struct SingleDayMedicationSheet: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle("添加当日用药")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -839,6 +973,29 @@ private struct SingleDayMedicationSheet: View {
             }
         }
         .frame(minWidth: 340, minHeight: 460)
+    }
+
+    private static let timePresets: [(label: String, hour: Int, minute: Int)] = [
+        ("早 08:00", 8, 0), ("午 12:30", 12, 30), ("晚 18:30", 18, 30), ("睡前 22:00", 22, 0)
+    ]
+
+    private var quickPickDrugs: [Drug] {
+        Array(localDrugs.filter { $0.deletedAt == nil }.prefix(10).map(Drug.init(local:)))
+    }
+
+    private func inferredDoseUnit(for drug: Drug?) -> String {
+        if let u = drug?.stockUnit?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty { return u }
+        if let parsed = DrugBarcodeHelper.parsePackSpec(nil, specification: drug?.specification ?? specification, dosageForm: drug?.dosageForm ?? customDosageForm).unit {
+            return parsed
+        }
+        return "片"
+    }
+
+    private var dosagePresets: [String] {
+        let unit = inferredDoseUnit(for: selectedDrug)
+        if unit == "ml" { return ["5 ml", "10 ml", "15 ml", "20 ml"] }
+        if unit == "片" { return ["0.5 片", "1 片", "1.5 片", "2 片", "3 片"] }
+        return ["1 \(unit)", "2 \(unit)", "3 \(unit)"]
     }
 
     private var matchingDrugs: [Drug] {
@@ -1022,8 +1179,49 @@ struct ScheduleEditorView: View {
                             Spacer(); Button("更换") { self.selectedDrug = nil; search = "" }
                         }
                     } else {
+                        if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !quickPickDrugs.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("从药品库快速点选")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(quickPickDrugs) { drug in
+                                            Button {
+                                                selectedDrug = drug
+                                                customName = drug.name
+                                                specification = drug.specification ?? ""
+                                                if dosage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                    dosage = "1 \(inferredDoseUnit(for: drug))"
+                                                }
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: DosageFormIcon.symbol(drug.dosageForm))
+                                                        .font(.caption2)
+                                                    Text(drug.displayName)
+                                                        .font(.caption.weight(.medium))
+                                                }
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                                .foregroundStyle(.teal)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         ForEach(matchingDrugs) { drug in
-                            Button { selectedDrug = drug; customName = drug.name; specification = drug.specification ?? ""; search = "" } label: {
+                            Button {
+                                selectedDrug = drug
+                                customName = drug.name
+                                specification = drug.specification ?? ""
+                                if dosage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    dosage = "1 \(inferredDoseUnit(for: drug))"
+                                }
+                                search = ""
+                            } label: {
                                 HStack { Image(systemName: DosageFormIcon.symbol(drug.dosageForm)).foregroundStyle(.teal); VStack(alignment: .leading) { Text(drug.displayName); Text([drug.dosageForm, drug.specification].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }; Spacer(); Image(systemName: "plus.circle") }
                             }.foregroundStyle(.primary)
                         }
@@ -1038,30 +1236,75 @@ struct ScheduleEditorView: View {
                         Label(customDosageForm.isEmpty ? "其他剂型" : customDosageForm,
                               systemImage: DosageFormIcon.symbol(customDosageForm)).foregroundStyle(.teal)
                     }
-                    TextField("每次剂量", text: $dosage)
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("每次剂量（如 1 片、10 mg）", text: $dosage)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(dosagePresets, id: \.self) { preset in
+                                    let active = (dosage.trimmingCharacters(in: .whitespacesAndNewlines) == preset)
+                                    Button(preset) { dosage = preset }
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(active ? Color.teal : Color.primary.opacity(0.06), in: Capsule())
+                                        .foregroundStyle(active ? .white : .primary)
+                                        .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
                 }
                 Section("计划") {
                     DatePicker("开始日期", selection: $startDate, displayedComponents: .date)
                     DatePicker("提醒时间", selection: $time, displayedComponents: .hourAndMinute)
-                    HStack {
-                        let fullDayNames = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-                        ForEach(1...7, id: \.self) { day in
-                            let isSelected = selectedDays.contains(day)
-                            Button(dayLabels[day - 1]) { if isSelected { selectedDays.remove(day) } else { selectedDays.insert(day) } }
-                                .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
-                                .background(isSelected ? Color.teal : Color.secondary.opacity(0.12), in: Circle())
-                                .foregroundStyle(isSelected ? .white : .primary)
-                                .accessibilityLabel(fullDayNames[day - 1])
-                                .accessibilityValue(isSelected ? "已选" : "未选")
-                                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Self.timePresets, id: \.label) { preset in
+                                Button(preset.label) {
+                                    if let updated = Calendar.current.date(bySettingHour: preset.hour, minute: preset.minute, second: 0, of: time) {
+                                        time = updated
+                                    }
+                                }
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.teal)
+                                .buttonStyle(.plain)
+                            }
                         }
-                    }.buttonStyle(.plain)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("重复周期")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            weekdayPresetButton("每天", days: Set(1...7))
+                            weekdayPresetButton("工作日", days: Set(1...5))
+                            weekdayPresetButton("周末", days: Set([6, 7]))
+                        }
+                        HStack {
+                            let fullDayNames = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+                            ForEach(1...7, id: \.self) { day in
+                                let isSelected = selectedDays.contains(day)
+                                Button(dayLabels[day - 1]) { if isSelected { selectedDays.remove(day) } else { selectedDays.insert(day) } }
+                                    .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
+                                    .background(isSelected ? Color.teal : Color.secondary.opacity(0.12), in: Circle())
+                                    .foregroundStyle(isSelected ? .white : .primary)
+                                    .accessibilityLabel(fullDayNames[day - 1])
+                                    .accessibilityValue(isSelected ? "已选" : "未选")
+                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            }
+                        }.buttonStyle(.plain)
+                    }
                     Toggle("设置本机通知", isOn: $notifications)
                     Toggle("设置结束日期", isOn: $endDateEnabled)
                     if endDateEnabled { DatePicker("结束日期", selection: $endDate, in: startDate..., displayedComponents: .date) }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle(isEditing ? "编辑提醒" : "添加提醒")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -1077,6 +1320,40 @@ struct ScheduleEditorView: View {
             }
         }
         .frame(minWidth: 340, minHeight: 520)
+    }
+
+    private static let timePresets: [(label: String, hour: Int, minute: Int)] = [
+        ("早 08:00", 8, 0), ("午 12:30", 12, 30), ("晚 18:30", 18, 30), ("睡前 22:00", 22, 0)
+    ]
+
+    private var quickPickDrugs: [Drug] {
+        Array(localDrugs.filter { $0.deletedAt == nil }.prefix(10).map(Drug.init(local:)))
+    }
+
+    private func inferredDoseUnit(for drug: Drug?) -> String {
+        if let u = drug?.stockUnit?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty { return u }
+        if let parsed = DrugBarcodeHelper.parsePackSpec(nil, specification: drug?.specification ?? specification, dosageForm: drug?.dosageForm ?? customDosageForm).unit {
+            return parsed
+        }
+        return "片"
+    }
+
+    private var dosagePresets: [String] {
+        let unit = inferredDoseUnit(for: selectedDrug)
+        if unit == "ml" { return ["5 ml", "10 ml", "15 ml", "20 ml"] }
+        if unit == "片" { return ["0.5 片", "1 片", "1.5 片", "2 片", "3 片"] }
+        return ["1 \(unit)", "2 \(unit)", "3 \(unit)"]
+    }
+
+    private func weekdayPresetButton(_ title: String, days: Set<Int>) -> some View {
+        let active = (selectedDays == days)
+        return Button(title) { selectedDays = days }
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(active ? Color.teal : Color.primary.opacity(0.06), in: Capsule())
+            .foregroundStyle(active ? .white : .primary)
+            .buttonStyle(.plain)
     }
 
     private var matchingDrugs: [Drug] {
@@ -1369,6 +1646,7 @@ struct ScheduleActionsView: View {
                         Task {
                             do {
                                 try await ReminderService.refresh(context: modelContext)
+                                await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
                                 onChange()
                             } catch { deletionError = error.localizedDescription }
                         }
@@ -1409,6 +1687,7 @@ struct ScheduleActionsView: View {
                     Task {
                         do {
                             try await ReminderService.refresh(context: modelContext)
+                            await MedicationLiveActivityManager.syncUpcoming(context: modelContext)
                             dismiss()
                         } catch { deletionError = error.localizedDescription }
                     }
@@ -1933,7 +2212,7 @@ struct DrugDetailView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
-                                    Text(DrugBarcodeHelper.displayBarcode(from: record.traceCode))
+                                    Text(DrugBarcodeHelper.displayBarcode(from: record.traceCode, productCode: record.productCode))
                                         .font(.system(.caption, design: .monospaced).weight(.medium))
                                         .foregroundStyle(.primary)
                                     Spacer()
@@ -2056,6 +2335,7 @@ struct DrugDetailView: View {
                         do { try FileManager.default.removeItem(atPath: pdfPath) }
                         catch { self.error = "药品已删除，但说明书文件清理失败：\(error.localizedDescription)" }
                     }
+                    Task { try? await ReminderService.refresh(context: modelContext) }
                     onChange()
                     dismiss()
                 } catch {
@@ -2176,6 +2456,7 @@ struct DrugEditorView: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle("编辑药品")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -2198,6 +2479,11 @@ struct DrugEditorView: View {
             let canonical = DrugBarcodeHelper.canonicalDrugCode(rawCode)
             drug.drugCode = canonical.isEmpty ? nil : canonical
         }
+        if let stock = drug.remainingStock { drug.remainingStock = max(0, stock) }
+        if let threshold = drug.lowStockThreshold { drug.lowStockThreshold = max(0, threshold) }
+        if let pack = drug.packSize, pack <= 0 { drug.packSize = nil }
+        if let hl = drug.halflifeHours, hl <= 0 { drug.halflifeHours = nil }
+        if let tm = drug.tmaxHours, tm <= 0 { drug.tmaxHours = nil }
         onSave(drug)
         dismiss()
     }
@@ -2337,6 +2623,7 @@ struct CustomCurveEditorView: View {
                     }
                 }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle("定制药物曲线")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2501,20 +2788,52 @@ struct AddDrugView: View {
                 Section("基本信息") {
                     TextField("通用名称", text: $name)
                     TextField("商品名", text: $tradeName)
-                    TextField("剂型（片剂、喷剂等）", text: $dosageForm)
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("剂型（片剂、喷剂等）", text: $dosageForm)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(["片剂", "胶囊", "颗粒", "口服液", "喷雾剂", "外用"], id: \.self) { form in
+                                    let active = (dosageForm == form)
+                                    Button(form) { dosageForm = form }
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(active ? Color.teal : Color.primary.opacity(0.06), in: Capsule())
+                                        .foregroundStyle(active ? .white : .primary)
+                                        .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
                     Label(dosageForm.isEmpty ? "其他剂型" : dosageForm, systemImage: DosageFormIcon.symbol(dosageForm)).foregroundStyle(.teal)
                     TextField("规格（如 10mg*14片/盒）", text: $specification)
                 }
                 Section("药代与库存（可选）") {
                     TextField("半衰期（小时）", text: $halflife)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
                     TextField("达峰时间（小时）", text: $tmax)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
                     TextField("剩余库存（如 30）", text: $remainingStock)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
                     TextField("低库存预警阈值（默认 5）", text: $lowStockThreshold)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
                     TextField("每盒/每瓶装量（如 14 或 30）", text: $packSize)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
                     TextField("库存单位（片 / 粒 / 袋 / ml）", text: $stockUnit)
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle("添加药品")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -2528,10 +2847,22 @@ struct AddDrugView: View {
         }
     }
 
+    private static func parsePositive(_ text: String) -> Double? {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard let v = Double(cleaned), v.isFinite, v > 0 else { return nil }
+        return v
+    }
+
+    private static func parseNonNegative(_ text: String) -> Double? {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard let v = Double(cleaned), v.isFinite, v >= 0 else { return nil }
+        return v
+    }
+
     private func save() async {
         let normalizedCode = DrugBarcodeHelper.canonicalDrugCode(drugCode)
         let parsedSpec = DrugBarcodeHelper.parsePackSpec(nil, specification: specification, dosageForm: dosageForm)
-        let resolvedPackSize = Double(packSize) ?? parsedSpec.quantity
+        let resolvedPackSize = Self.parsePositive(packSize) ?? parsedSpec.quantity
         let trimmedUnit = stockUnit.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedUnit = trimmedUnit.isEmpty ? parsedSpec.unit : trimmedUnit
         let drug = LocalDrug(
@@ -2540,10 +2871,10 @@ struct AddDrugView: View {
             dosageForm: dosageForm.isEmpty ? nil : dosageForm,
             specification: specification.isEmpty ? nil : specification,
             drugCode: normalizedCode.isEmpty ? nil : normalizedCode,
-            halflifeHours: Double(halflife),
-            tmaxHours: Double(tmax),
-            remainingStock: Double(remainingStock),
-            lowStockThreshold: Double(lowStockThreshold),
+            halflifeHours: Self.parsePositive(halflife),
+            tmaxHours: Self.parsePositive(tmax),
+            remainingStock: Self.parseNonNegative(remainingStock),
+            lowStockThreshold: Self.parseNonNegative(lowStockThreshold),
             packSize: resolvedPackSize,
             stockUnit: resolvedUnit
         )
@@ -2854,6 +3185,7 @@ struct SyncSettingsView: View {
             }
             if let error { Text(error).foregroundStyle(.red) }
         }
+        .concenterDismissableKeyboard()
         .nativeGroupedListStyle()
         .navigationTitle("通知与同步")
         .confirmationDialog("从 WebDAV 覆盖恢复本机数据？", isPresented: $showingOverwriteConfirmation, titleVisibility: .visible) {
@@ -2995,6 +3327,7 @@ struct LocalDataStatsView: View {
                     if snapshot.otherLogCount > 0 {
                         LabeledContent("其他状态打卡", value: "\(snapshot.otherLogCount) 条")
                     }
+                    LabeledContent("库存入库批次", value: "\(snapshot.activeTraceCount) 条")
                     LabeledContent("就诊病历（仅本机）", value: "\(snapshot.caseRecordCount) 条")
                     LabeledContent("有效记录合计") {
                         Text("\(snapshot.activeRecordTotal) 条")
@@ -3011,6 +3344,9 @@ struct LocalDataStatsView: View {
                         }
                         if snapshot.deletedScheduleCount > 0 {
                             LabeledContent("已删除计划标记", value: "\(snapshot.deletedScheduleCount) 条")
+                        }
+                        if snapshot.deletedTraceCount > 0 {
+                            LabeledContent("已删除入库批次标记", value: "\(snapshot.deletedTraceCount) 条")
                         }
                     } header: {
                         Text("同步保留标记")
@@ -3889,6 +4225,24 @@ extension View {
             .padding(.vertical, 2.5)
             .background(color.opacity(0.15), in: Capsule())
             .foregroundStyle(color)
+    }
+
+    @ViewBuilder func concenterDismissableKeyboard() -> some View {
+        #if os(iOS)
+        self
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        #else
+        self
+        #endif
     }
 }
 

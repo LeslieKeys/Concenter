@@ -522,6 +522,8 @@ struct CaseDetailView: View {
     let record: LocalCaseRecord
 
     @State private var showingEditor = false
+    @State private var showingAddReminder = false
+    @State private var permissionWarning: String?
     @State private var showingDeleteConfirm = false
     @State private var copiedPrescriptions = false
     @State private var error: String?
@@ -602,6 +604,16 @@ struct CaseDetailView: View {
                                 .foregroundStyle(.teal)
                             Spacer()
                             Button {
+                                showingAddReminder = true
+                            } label: {
+                                Label("设提醒", systemImage: "bell.badge.plus")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.teal)
+
+                            Button {
                                 #if os(iOS)
                                 UIPasteboard.general.string = record.prescriptions
                                 #elseif os(macOS)
@@ -671,6 +683,16 @@ struct CaseDetailView: View {
         }
         .sheet(isPresented: $showingEditor) {
             CaseEditorView(existingRecord: record) { }
+        }
+        .sheet(isPresented: $showingAddReminder) {
+            ScheduleEditorView { warning in
+                if let warning { permissionWarning = warning }
+            }
+        }
+        .alert("通知权限未开启", isPresented: Binding(get: { permissionWarning != nil }, set: { if !$0 { permissionWarning = nil } })) {
+            Button("好", role: .cancel) { permissionWarning = nil }
+        } message: {
+            Text(permissionWarning ?? "")
         }
         .confirmationDialog("删除这条就诊病历？", isPresented: $showingDeleteConfirm, titleVisibility: .visible) {
             Button("确认删除", role: .destructive) {
@@ -889,6 +911,7 @@ struct CaseEditorView: View {
                     }
                 }
             }
+            .concenterDismissableKeyboard()
             .navigationTitle(isEditing ? "编辑病历" : "新增病历")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

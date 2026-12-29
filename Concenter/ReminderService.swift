@@ -132,13 +132,15 @@ enum ReminderService {
             .filter { $0.deletedAt == nil && $0.expiryDateValue != nil }
         var scheduledExpiryKeys = Set<String>()
         for record in traceRecords {
-            if let drugID = record.drugID, let drug = activeDrugsByID[drugID],
-               let stock = drug.remainingStock, stock <= 0 {
-                continue
+            if let drugID = record.drugID {
+                // Skip if the linked drug was deleted or its remaining stock has reached zero.
+                guard let drug = activeDrugsByID[drugID] else { continue }
+                if let stock = drug.remainingStock, stock <= 0 { continue }
             }
-            guard let expiryDate = record.expiryDateValue, let expText = record.expireDate else { continue }
+            guard let expiryDate = record.expiryDateValue,
+                  let normalizedExp = DrugBarcodeHelper.formatISODate(expiryDate) as String? else { continue }
             for leadDays in [30, 7, 0] {
-                let dedupKey = "\(record.drugName)|\(expText)|\(leadDays)"
+                let dedupKey = "\(record.drugID.map(String.init) ?? record.drugName)|\(normalizedExp)|\(leadDays)"
                 guard scheduledExpiryKeys.insert(dedupKey).inserted else { continue }
                 guard let alertDay = calendar.date(byAdding: .day, value: -leadDays, to: calendar.startOfDay(for: expiryDate)),
                       let triggerDate = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: alertDay),
@@ -146,16 +148,17 @@ enum ReminderService {
                 let content = UNMutableNotificationContent()
                 if leadDays == 0 {
                     content.title = "药品今日到期"
-                    content.body = "\(record.drugName)（有效期至 \(expText)）今日到期，请勿继续服用过期药品。"
+                    content.body = "\(record.drugName)（有效期至 \(normalizedExp)）今日到期，请勿继续服用过期药品。"
                 } else {
                     content.title = "药品临期提醒（还剩 \(leadDays) 天）"
                     let batchPart = record.batchNo.map { "批号 \($0) · " } ?? ""
-                    content.body = "\(record.drugName)（\(batchPart)有效期至 \(expText)）即将过期，请及时检查或更换。"
+                    content.body = "\(record.drugName)（\(batchPart)有效期至 \(normalizedExp)）即将过期，请及时检查或更换。"
                 }
                 content.sound = .default
                 let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: triggerDate)
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-                let safeID = "\(record.traceCode.prefix(16))-\(leadDays)-g\(generation)"
+                let sanitizedCode = record.traceCode.replacingOccurrences(of: "/", with: "_")
+                let safeID = "\(sanitizedCode)-\(leadDays)-g\(generation)"
                 expiryRequests.append((triggerDate, UNNotificationRequest(identifier: "expiry-\(safeID)", content: content, trigger: trigger)))
             }
         }
