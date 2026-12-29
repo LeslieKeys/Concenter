@@ -2,6 +2,9 @@ import PhotosUI
 import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
+#if canImport(VisionKit)
+import VisionKit
+#endif
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -990,24 +993,47 @@ struct CaseEditorView: View {
     }
 }
 
-// MARK: - Offline Medical Record OCR Sheet (拍照 / 相册多页识别)
+// MARK: - Offline Medical Record OCR Sheet (iOS 原生文档扫描 + VisionKit 实况文本引擎)
 
 struct MedicalRecordOCRSheet: View {
+    private struct LiveTextPreviewTarget: Identifiable {
+        let id = UUID()
+        let pageIndex: Int
+    }
+
+    enum QuickFillField: String, CaseIterable, Identifiable {
+        case department = "科室"
+        case diagnosis = "诊断"
+        case chiefComplaint = "主诉"
+        case prescriptions = "处方"
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
+    @Query(sort: \LocalDrug.name) private var localDrugs: [LocalDrug]
     var onApply: (ParsedMedicalRecord) -> Void
 
     #if os(iOS)
     @State private var images: [UIImage] = []
-    @State private var showingCamera = false
+    @State private var showingDocumentScanner = false
+    @State private var showingFallbackCamera = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var liveTextPreviewTarget: LiveTextPreviewTarget?
     #elseif os(macOS)
     @State private var images: [NSImage] = []
     @State private var showingImageImporter = false
     #endif
 
+    @State private var removeRedStamps = true
     @State private var isRecognizing = false
     @State private var parsedResult: ParsedMedicalRecord?
     @State private var error: String?
+
+    private var customDrugWords: [String] {
+        localDrugs
+            .filter { $0.deletedAt == nil }
+            .flatMap { [$0.name, $0.tradeName].compactMap { $0 } }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1016,31 +1042,35 @@ struct MedicalRecordOCRSheet: View {
                     // Capture / pick card
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Label("选择或拍摄病历照片", systemImage: "doc.viewfinder")
+                            Label("扫描或选择病历单", systemImage: "doc.viewfinder")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Text("本机离线 OCR")
+                            Text("iOS 原生实况文本")
                                 .concenterTag(color: .teal)
                         }
 
-                        Text("支持拍摄多页门诊记录单（按页序自动拼接识别），所有图片仅在本机内存处理，不上传任何服务器。")
+                        Text("推荐使用「扫描病历文档」调用 iOS 系统原生文档扫描仪（自动找边矫正、高对比度增强、支持连续扫多页）；相册照片会自动执行去红章与超分增强，全程本机离线处理。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
                         #if os(iOS)
                         HStack(spacing: 10) {
                             Button {
-                                showingCamera = true
+                                if VNDocumentCameraViewController.isSupported {
+                                    showingDocumentScanner = true
+                                } else {
+                                    showingFallbackCamera = true
+                                }
                             } label: {
-                                Label(images.isEmpty ? "拍照上传" : "继续拍下一页", systemImage: "camera.fill")
+                                Label(images.isEmpty ? "扫描病历文档" : "继续扫描加页", systemImage: "doc.viewfinder.fill")
                                     .font(.subheadline.weight(.semibold))
                                     .frame(maxWidth: .infinity)
                             }
                             .concenterPrimaryButton()
-                            .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
+                            .disabled(!VNDocumentCameraViewController.isSupported && !UIImagePickerController.isSourceTypeAvailable(.camera))
 
                             PhotosPicker(selection: $selectedPhotoItems, maxSelectionCount: 6, matching: .images) {
-                                Label("从相册选择", systemImage: "photo.on.rectangle.angled")
+                                Label("相册选图", systemImage: "photo.on.rectangle.angled")
                                     .font(.subheadline.weight(.medium))
                                     .frame(maxWidth: .infinity)
                             }
@@ -1056,47 +1086,93 @@ struct MedicalRecordOCRSheet: View {
                         .concenterPrimaryButton()
                         #endif
 
-                        if !images.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 10) {
-                                    ForEach(Array(images.enumerated()), id: \.offset) { idx, img in
-                                        ZStack(alignment: .topTrailing) {
-                                            #if os(iOS)
-                                            Image(uiImage: img)
-                                                .resizable()
-                                                .scaledToFill()
-                                                .frame(width: 96, height: 128)
-                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                            #elseif os(macOS)
-                                            Image(nsImage: img)
-                                                .resizable()
-                                                .scaledToFill()
-                                                .frame(width: 96, height: 128)
-                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                            #endif
+                        Toggle(isOn: $removeRedStamps) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("智能去红章与低清超分增强")
+                                    .font(.caption.weight(.semibold))
+                                Text("自动淡化医院红色印章干扰并放大模糊字迹，提升压章处识别率")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(.teal)
+                        .onChange(of: removeRedStamps) { _, _ in
+                            if !images.isEmpty {
+                                Task { await runOCR() }
+                            }
+                        }
 
-                                            Button {
-                                                images.remove(at: idx)
-                                                parsedResult = nil
-                                            } label: {
-                                                Image(systemName: "xmark.circle.fill")
-                                                    .foregroundStyle(.white, .black.opacity(0.65))
-                                                    .padding(4)
+                        if !images.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 10) {
+                                        ForEach(Array(images.enumerated()), id: \.offset) { idx, img in
+                                            ZStack(alignment: .topTrailing) {
+                                                #if os(iOS)
+                                                Button {
+                                                    liveTextPreviewTarget = LiveTextPreviewTarget(pageIndex: idx)
+                                                } label: {
+                                                    Image(uiImage: img)
+                                                        .resizable()
+                                                        .scaledToFill()
+                                                        .frame(width: 104, height: 138)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                                }
+                                                .buttonStyle(.plain)
+                                                #elseif os(macOS)
+                                                Image(nsImage: img)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: 104, height: 138)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                                #endif
+
+                                                Button {
+                                                    images.remove(at: idx)
+                                                    if images.isEmpty {
+                                                        parsedResult = nil
+                                                    } else {
+                                                        Task { await runOCR() }
+                                                    }
+                                                } label: {
+                                                    Image(systemName: "xmark.circle.fill")
+                                                        .foregroundStyle(.white, .black.opacity(0.65))
+                                                        .padding(4)
+                                                }
+                                                .buttonStyle(.plain)
                                             }
-                                            .buttonStyle(.plain)
-                                        }
-                                        .overlay(alignment: .bottomLeading) {
-                                            Text("第\(idx + 1)页")
+                                            .overlay(alignment: .bottomLeading) {
+                                                HStack(spacing: 3) {
+                                                    Text("第\(idx + 1)页")
+                                                    #if os(iOS)
+                                                    Image(systemName: "text.viewfinder")
+                                                    #endif
+                                                }
                                                 .font(.caption2.weight(.semibold))
                                                 .foregroundStyle(.white)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
-                                                .background(.black.opacity(0.55), in: Capsule())
+                                                .background(.black.opacity(0.6), in: Capsule())
                                                 .padding(4)
+                                                .allowsHitTesting(false)
+                                            }
                                         }
                                     }
+                                    .padding(.vertical, 4)
                                 }
-                                .padding(.vertical, 4)
+
+                                #if os(iOS)
+                                if ImageAnalyzer.isSupported {
+                                    Button {
+                                        liveTextPreviewTarget = LiveTextPreviewTarget(pageIndex: 0)
+                                    } label: {
+                                        Label("点开图片使用 iOS 原生「实况文本」涂抹选词补填", systemImage: "text.viewfinder")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.teal)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                #endif
                             }
 
                             Button {
@@ -1107,9 +1183,9 @@ struct MedicalRecordOCRSheet: View {
                                         ProgressView()
                                             .controlSize(.small)
                                     } else {
-                                        Image(systemName: "text.viewfinder")
+                                        Image(systemName: "sparkles")
                                     }
-                                    Text(isRecognizing ? "正在本机识别文字…" : "开始识别（共 \(images.count) 页）")
+                                    Text(isRecognizing ? "正在调用原生实况文本识别…" : (parsedResult == nil ? "开始识别（共 \(images.count) 页）" : "重新识别（共 \(images.count) 页）"))
                                         .font(.subheadline.weight(.semibold))
                                 }
                                 .frame(maxWidth: .infinity)
@@ -1137,7 +1213,7 @@ struct MedicalRecordOCRSheet: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.green)
                                 Spacer()
-                                Text("可在下一步微调")
+                                Text(parsed.engineDescription.isEmpty ? "可在下一步微调" : parsed.engineDescription)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -1153,7 +1229,7 @@ struct MedicalRecordOCRSheet: View {
                             previewRow("主诉/病史", parsed.chiefComplaint)
                             previewRow("处方/处理", parsed.prescriptions)
 
-                            DisclosureGroup("查看 OCR 原始全文（便于核对印章遮挡处）") {
+                            DisclosureGroup("查看实况文本原始全文（便于核对红章遮挡处）") {
                                 Text(parsed.rawText)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -1180,7 +1256,7 @@ struct MedicalRecordOCRSheet: View {
                 }
                 .padding(16)
             }
-            .navigationTitle("拍照识别病历")
+            .navigationTitle("原生扫描识别病历")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -1190,13 +1266,38 @@ struct MedicalRecordOCRSheet: View {
                 }
             }
             #if os(iOS)
-            .fullScreenCover(isPresented: $showingCamera) {
+            .fullScreenCover(isPresented: $showingDocumentScanner) {
+                NativeDocumentScannerView(
+                    onScannedPages: { scanned in
+                        guard !scanned.isEmpty else { return }
+                        images.append(contentsOf: scanned)
+                        error = nil
+                        Task { await runOCR() }
+                    },
+                    onError: { err in
+                        error = err
+                    }
+                )
+                .ignoresSafeArea()
+            }
+            .fullScreenCover(isPresented: $showingFallbackCamera) {
                 MedicalRecordCameraPicker { image in
                     images.append(image)
-                    parsedResult = nil
                     error = nil
+                    Task { await runOCR() }
                 }
                 .ignoresSafeArea()
+            }
+            .sheet(item: $liveTextPreviewTarget) { target in
+                if images.indices.contains(target.pageIndex) {
+                    NativeLiveTextPreviewSheet(
+                        image: images[target.pageIndex],
+                        pageTitle: "第 \(target.pageIndex + 1) 页 · 原生实况文本",
+                        defaultRemoveRedStamps: removeRedStamps
+                    ) { field, selectedSnippet in
+                        applyLiveTextSnippet(selectedSnippet, to: field)
+                    }
+                }
             }
             .onChange(of: selectedPhotoItems) { _, newItems in
                 guard !newItems.isEmpty else { return }
@@ -1211,8 +1312,10 @@ struct MedicalRecordOCRSheet: View {
                     await MainActor.run {
                         images.append(contentsOf: loaded)
                         selectedPhotoItems = []
-                        parsedResult = nil
                         error = nil
+                    }
+                    if !loaded.isEmpty {
+                        await runOCR()
                     }
                 }
             }
@@ -1226,8 +1329,8 @@ struct MedicalRecordOCRSheet: View {
                             images.append(img)
                         }
                     }
-                    parsedResult = nil
                     error = nil
+                    Task { await runOCR() }
                 }
             }
             #endif
@@ -1250,13 +1353,37 @@ struct MedicalRecordOCRSheet: View {
         }
     }
 
+    private func applyLiveTextSnippet(_ snippet: String, to field: QuickFillField) {
+        let cleaned = MedicalOCRTextNormalizer.normalize(
+            snippet.trimmingCharacters(in: .whitespacesAndNewlines),
+            customDrugNames: customDrugWords
+        )
+        guard !cleaned.isEmpty else { return }
+        var current = parsedResult ?? ParsedMedicalRecord()
+        switch field {
+        case .department:
+            current.department = cleaned
+        case .diagnosis:
+            current.diagnosis = current.diagnosis.isEmpty ? cleaned : "\(current.diagnosis)；\(cleaned)"
+        case .chiefComplaint:
+            current.chiefComplaint = current.chiefComplaint.isEmpty ? cleaned : "\(current.chiefComplaint)\n\(cleaned)"
+        case .prescriptions:
+            current.prescriptions = current.prescriptions.isEmpty ? cleaned : "\(current.prescriptions)\n\(cleaned)"
+        }
+        parsedResult = current
+    }
+
     private func runOCR() async {
         guard !images.isEmpty else { return }
         isRecognizing = true
         error = nil
         defer { isRecognizing = false }
         do {
-            let parsed = try await MedicalRecordOCRService.recognize(images: images)
+            let parsed = try await MedicalRecordOCRService.recognize(
+                images: images,
+                removeRedStamps: removeRedStamps,
+                customWords: customDrugWords
+            )
             parsedResult = parsed
         } catch {
             self.error = error.localizedDescription
@@ -1265,6 +1392,272 @@ struct MedicalRecordOCRSheet: View {
 }
 
 #if os(iOS)
+/// Apple's native iOS Document Scanner (`VNDocumentCameraViewController` — same engine as Apple Notes / Files).
+/// Automatically detects paper edges, flattens perspective, removes shadows, boosts document contrast, and scans multiple pages.
+private struct NativeDocumentScannerView: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    var onScannedPages: ([UIImage]) -> Void
+    var onError: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let scanner = VNDocumentCameraViewController()
+        scanner.delegate = context.coordinator
+        return scanner
+    }
+
+    func updateUIViewController(_ uiViewController: VNDocumentCameraViewController, context: Context) {}
+
+    final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+        let parent: NativeDocumentScannerView
+        init(parent: NativeDocumentScannerView) { self.parent = parent }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
+            var pages: [UIImage] = []
+            for idx in 0..<scan.pageCount {
+                pages.append(scan.imageOfPage(at: idx))
+            }
+            parent.onScannedPages(pages)
+            parent.dismiss()
+        }
+
+        func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
+            parent.dismiss()
+        }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
+            parent.onError("文档扫描失败：\(error.localizedDescription)")
+            parent.dismiss()
+        }
+    }
+}
+
+/// Interactive iOS Native Live Text (`ImageAnalysisInteraction` + `ImageAnalyzer`) viewer.
+/// Gives users the exact iOS Photos Live Text experience: pinch-to-zoom, native blue selection handles directly on the image,
+/// native Live Text corner button, toggleable red-stamp removal view, and one-tap field insertion.
+private struct NativeLiveTextPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let image: UIImage
+    let pageTitle: String
+    let defaultRemoveRedStamps: Bool
+    var onInsertSnippet: (MedicalRecordOCRSheet.QuickFillField, String) -> Void
+
+    @State private var useEnhancedImage: Bool
+    @State private var enhancedImage: UIImage?
+    @State private var selectedText: String = ""
+    @State private var insertedToast: String?
+
+    init(
+        image: UIImage,
+        pageTitle: String,
+        defaultRemoveRedStamps: Bool,
+        onInsertSnippet: @escaping (MedicalRecordOCRSheet.QuickFillField, String) -> Void
+    ) {
+        self.image = image
+        self.pageTitle = pageTitle
+        self.defaultRemoveRedStamps = defaultRemoveRedStamps
+        self.onInsertSnippet = onInsertSnippet
+        _useEnhancedImage = State(initialValue: defaultRemoveRedStamps)
+    }
+
+    private var displayedImage: UIImage {
+        if useEnhancedImage, let enhancedImage {
+            return enhancedImage
+        }
+        return image
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 10) {
+                Picker("图像模式", selection: $useEnhancedImage) {
+                    Text("去红章增强图").tag(true)
+                    Text("原始照片").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+
+                LiveTextInteractiveImageView(
+                    image: displayedImage,
+                    selectedText: $selectedText
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 12)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if let insertedToast {
+                        Label(insertedToast, systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    }
+                    let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        Text("提示：双指可放大图片，长按或拖动图片上的文字即可使用 iOS 原生「实况文本」精准选词。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("已选：\(trimmed)")
+                            .font(.caption)
+                            .lineLimit(2)
+                            .foregroundStyle(.primary)
+                        HStack(spacing: 8) {
+                            ForEach(MedicalRecordOCRSheet.QuickFillField.allCases) { field in
+                                Button("填入\(field.rawValue)") {
+                                    onInsertSnippet(field, trimmed)
+                                    insertedToast = "已填入「\(field.rawValue)」"
+                                }
+                                .font(.caption.weight(.semibold))
+                                .concenterSecondaryButton()
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
+            .navigationTitle(pageTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                if enhancedImage == nil,
+                   let cg = MedicalRecordOCRService.normalizedCGImage(from: image),
+                   let out = await Task.detached(priority: .userInitiated, operation: {
+                       MedicalRecordOCRService.enhanceDocumentImage(cg, removeRedStamps: true)
+                   }).value {
+                    enhancedImage = UIImage(cgImage: out)
+                }
+            }
+        }
+    }
+}
+
+private struct LiveTextInteractiveImageView: UIViewRepresentable {
+    let image: UIImage
+    @Binding var selectedText: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> LiveTextContainerView {
+        let view = LiveTextContainerView()
+        view.configure(with: image, coordinator: context.coordinator)
+        return view
+    }
+
+    func updateUIView(_ uiView: LiveTextContainerView, context: Context) {
+        context.coordinator.parent = self
+        uiView.updateImageIfNeeded(image, coordinator: context.coordinator)
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate, ImageAnalysisInteractionDelegate {
+        var parent: LiveTextInteractiveImageView
+        weak var imageView: UIImageView?
+        private var analyzeTask: Task<Void, Never>?
+
+        init(parent: LiveTextInteractiveImageView) {
+            self.parent = parent
+        }
+
+        deinit {
+            analyzeTask?.cancel()
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            imageView
+        }
+
+        func contentView(for interaction: ImageAnalysisInteraction) -> UIView? {
+            imageView
+        }
+
+        func textSelectionDidChange(_ interaction: ImageAnalysisInteraction) {
+            parent.selectedText = interaction.selectedText
+        }
+
+        func analyze(image: UIImage, interaction: ImageAnalysisInteraction) {
+            analyzeTask?.cancel()
+            interaction.analysis = nil
+            parent.selectedText = ""
+            guard ImageAnalyzer.isSupported else { return }
+            analyzeTask = Task {
+                let analyzer = ImageAnalyzer()
+                var config = ImageAnalyzer.Configuration([.text])
+                config.locales = ["zh-Hans", "en-US"]
+                if let analysis = try? await analyzer.analyze(image, configuration: config),
+                   !Task.isCancelled {
+                    interaction.analysis = analysis
+                    interaction.preferredInteractionTypes = .textSelection
+                }
+            }
+        }
+    }
+
+    final class LiveTextContainerView: UIView {
+        private let scrollView = UIScrollView()
+        private let imageView = UIImageView()
+        private let interaction = ImageAnalysisInteraction()
+        private var currentImage: UIImage?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .secondarySystemBackground
+            scrollView.minimumZoomScale = 1.0
+            scrollView.maximumZoomScale = 4.0
+            scrollView.showsHorizontalScrollIndicator = false
+            scrollView.showsVerticalScrollIndicator = false
+            scrollView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(scrollView)
+
+            imageView.contentMode = .scaleAspectFit
+            imageView.isUserInteractionEnabled = true
+            imageView.translatesAutoresizingMaskIntoConstraints = false
+            scrollView.addSubview(imageView)
+
+            NSLayoutConstraint.activate([
+                scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                scrollView.topAnchor.constraint(equalTo: topAnchor),
+                scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+                imageView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+                imageView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+                imageView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+                imageView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+                imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
+            ])
+
+            imageView.addInteraction(interaction)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        func configure(with image: UIImage, coordinator: Coordinator) {
+            coordinator.imageView = imageView
+            scrollView.delegate = coordinator
+            interaction.delegate = coordinator
+            updateImageIfNeeded(image, coordinator: coordinator)
+        }
+
+        func updateImageIfNeeded(_ image: UIImage, coordinator: Coordinator) {
+            guard currentImage !== image else { return }
+            currentImage = image
+            scrollView.setZoomScale(1.0, animated: false)
+            imageView.image = image
+            coordinator.analyze(image: image, interaction: interaction)
+        }
+    }
+}
+
 private struct MedicalRecordCameraPicker: UIViewControllerRepresentable {
     @Environment(\.dismiss) private var dismiss
     var onCapture: (UIImage) -> Void
