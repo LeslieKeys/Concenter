@@ -219,14 +219,14 @@ enum MedicalRecordParser {
                 }
             }
 
-            // 3. Explicit department line (e.g., "科室: 心身医学科")
-            if result.department.isEmpty, let dept = extractAfterLabel(line, labels: ["就诊科室", "科室", "科别"]) {
+            // 3. Explicit department line (e.g., "科室: 心身医学科", "门诊科室: 呼吸内科")
+            if result.department.isEmpty, let dept = extractAfterLabel(line, labels: ["就诊科室", "门诊科室", "挂号科室", "科室", "科别"]) {
                 result.department = cleanInlineValue(dept)
                 continue
             }
 
-            // 4. Explicit physician line (e.g., "医师: 王钰萍")
-            if result.physician.isEmpty, let doc = extractAfterLabel(line, labels: ["接诊医师", "主治医师", "经治医师", "医师", "医生", "签名"]) {
+            // 4. Explicit physician line (e.g., "医师: 王钰萍", "开单医师: 张三")
+            if result.physician.isEmpty, let doc = extractAfterLabel(line, labels: ["接诊医师", "接诊医生", "主治医师", "主治医生", "经治医师", "开单医师", "医师", "医生", "签名"]) {
                 let cleaned = cleanInlineValue(doc)
                 if !cleaned.isEmpty {
                     result.physician = cleaned
@@ -266,7 +266,7 @@ enum MedicalRecordParser {
                 if !rest.isEmpty { diagnosisLines.append(rest) }
                 continue
             }
-            if let rest = extractAfterLabel(line, labels: ["处理意见", "治疗意见", "处方", "医嘱", "配药", "处理", "建议"]) {
+            if let rest = extractAfterLabel(line, labels: ["处理意见", "治疗意见", "用药建议", "药物治疗", "西药处方", "中成药", "处方", "医嘱", "配药", "处置", "处理", "建议"]) {
                 section = .treatment
                 if !rest.isEmpty { treatmentLines.append(rest) }
                 continue

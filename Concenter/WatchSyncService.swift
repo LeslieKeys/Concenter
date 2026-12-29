@@ -45,10 +45,23 @@ final class WatchSyncManager: NSObject {
     static let shared = WatchSyncManager()
 
     private var container: ModelContainer?
-    private var processedActionIDs: Set<UUID> = []
+    private static let processedActionsKey = "concenter.watch.processedActionIDs.v1"
+    private var processedActionIDs: [String] = []
 
     private override init() {
         super.init()
+        processedActionIDs = UserDefaults.standard.stringArray(forKey: Self.processedActionsKey) ?? []
+    }
+
+    private func markActionProcessed(_ id: UUID) -> Bool {
+        let key = id.uuidString
+        guard !processedActionIDs.contains(key) else { return false }
+        processedActionIDs.append(key)
+        if processedActionIDs.count > 200 {
+            processedActionIDs.removeFirst(processedActionIDs.count - 200)
+        }
+        UserDefaults.standard.set(processedActionIDs, forKey: Self.processedActionsKey)
+        return true
     }
 
     func attach(container: ModelContainer) {
@@ -149,7 +162,7 @@ final class WatchSyncManager: NSObject {
         guard let container else { return nil }
         let context = container.mainContext
 
-        guard processedActionIDs.insert(action.actionID).inserted else {
+        guard markActionProcessed(action.actionID) else {
             return encodedSnapshot(context: context)
         }
 
@@ -161,6 +174,10 @@ final class WatchSyncManager: NSObject {
         }
 
         let allLogs = (try? context.fetch(FetchDescriptor<LocalIntakeLog>())) ?? []
+        // Also enforce database-level idempotency by LocalIntakeLog.id
+        if allLogs.contains(where: { $0.id == action.actionID }) {
+            return encodedSnapshot(context: context)
+        }
         let dayLogs = allLogs.filter {
             $0.isTaken &&
             $0.scheduleID == schedule.id &&

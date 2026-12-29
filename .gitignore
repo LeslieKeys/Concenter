@@ -4,5 +4,6 @@
 .swiftpm/
 build/
 DerivedData/
+PDF/
 *.xcuserstate
 xcuserdata/

@@ -110,30 +110,36 @@ if [[ "$HTTP_CODE" -ge 200 && "$HTTP_CODE" -lt 300 ]]; then
 
   IPA_PATH="${IPA_PATH:-$ROOT_DIR/build/iOS27/Concenter.ipa}"
   if [[ -n "$RELEASE_ID" && -f "$IPA_PATH" ]]; then
-    ASSET_NAME="$(python3 - "$ROOT_DIR" <<'PY'
+    read -r EXPECTED_VER EXPECTED_BLD ASSET_NAME <<< "$(python3 - "$ROOT_DIR" <<'PY'
 import re, sys
 text = open(f"{sys.argv[1]}/Concenter.xcodeproj/project.xcproj", encoding="utf-8").read()
 ver = (re.search(r'"MARKETING_VERSION"\s*:\s*"([^"]+)"', text) or [None, "1.2.0"])[1]
 bld = (re.search(r'"CURRENT_PROJECT_VERSION"\s*:\s*"([^"]+)"', text) or [None, "0"])[1]
-print(f"Concenter-v{ver}-build.{bld}.ipa")
+print(f"{ver} {bld} Concenter-v{ver}-build.{bld}.ipa")
 PY
 )"
-    UPLOAD_URL="${SCHEME}://${HOST_PORT}/api/v1/repos/${REPO_PATH}/releases/${RELEASE_ID}/assets?name=${ASSET_NAME}"
-    UPLOAD_RESP="$(curl -4 -sS --max-time 120 -w "\n%{http_code}" \
-      -u "${GIT_USER}:${GIT_PASS}" \
-      -H "Accept: application/json" \
-      -X POST \
-      -F "attachment=@${IPA_PATH}" \
-      "$UPLOAD_URL")"
-    UPLOAD_CODE="$(echo "$UPLOAD_RESP" | tail -n 1)"
-    UPLOAD_BODY="$(echo "$UPLOAD_RESP" | sed '$d')"
-    if [[ "$UPLOAD_CODE" -ge 200 && "$UPLOAD_CODE" -lt 300 ]]; then
-      DL_URL="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("browser_download_url",""))' <<< "$UPLOAD_BODY" 2>/dev/null || true)"
-      echo "Uploaded IPA asset: ${ASSET_NAME} (HTTP ${UPLOAD_CODE})"
-      [[ -n "$DL_URL" ]] && echo "Asset URL: ${DL_URL}"
+    IPA_VER="$(unzip -p "$IPA_PATH" Payload/Concenter.app/Info.plist 2>/dev/null | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || true)"
+    IPA_BLD="$(unzip -p "$IPA_PATH" Payload/Concenter.app/Info.plist 2>/dev/null | plutil -extract CFBundleVersion raw - 2>/dev/null || true)"
+    if [[ "$IPA_VER" != "$EXPECTED_VER" || "$IPA_BLD" != "$EXPECTED_BLD" ]]; then
+      echo "Skipping IPA attachment: IPA version (${IPA_VER:-unknown} build ${IPA_BLD:-unknown}) does not match project (${EXPECTED_VER} build ${EXPECTED_BLD}). Rebuild with ./scripts/build_ipa.sh first." >&2
     else
-      echo "IPA asset upload returned HTTP ${UPLOAD_CODE}: ${UPLOAD_BODY}" >&2
-      exit 1
+      UPLOAD_URL="${SCHEME}://${HOST_PORT}/api/v1/repos/${REPO_PATH}/releases/${RELEASE_ID}/assets?name=${ASSET_NAME}"
+      UPLOAD_RESP="$(curl -4 -sS --max-time 120 -w "\n%{http_code}" \
+        -u "${GIT_USER}:${GIT_PASS}" \
+        -H "Accept: application/json" \
+        -X POST \
+        -F "attachment=@${IPA_PATH}" \
+        "$UPLOAD_URL")"
+      UPLOAD_CODE="$(echo "$UPLOAD_RESP" | tail -n 1)"
+      UPLOAD_BODY="$(echo "$UPLOAD_RESP" | sed '$d')"
+      if [[ "$UPLOAD_CODE" -ge 200 && "$UPLOAD_CODE" -lt 300 ]]; then
+        DL_URL="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("browser_download_url",""))' <<< "$UPLOAD_BODY" 2>/dev/null || true)"
+        echo "Uploaded IPA asset: ${ASSET_NAME} (HTTP ${UPLOAD_CODE})"
+        [[ -n "$DL_URL" ]] && echo "Asset URL: ${DL_URL}"
+      else
+        echo "IPA asset upload returned HTTP ${UPLOAD_CODE}: ${UPLOAD_BODY}" >&2
+        exit 1
+      fi
     fi
   else
     echo "Skipping IPA attachment: IPA not found at ${IPA_PATH}" >&2

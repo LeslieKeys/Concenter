@@ -1396,14 +1396,25 @@ struct StockManagementView: View {
                 Label("编辑批次与效期", systemImage: "pencil")
             }
             Button(role: .destructive) {
-                record.deletedAt = .now
-                record.updatedAt = .now
-                try? context.save()
-                Task { try? await ReminderService.refresh(context: context) }
+                deleteStockRecord(record, adjustStock: true)
             } label: {
-                Label("删除此入库记录", systemImage: "trash")
+                Label("删除记录并回退库存", systemImage: "trash")
             }
         }
+    }
+
+    private func deleteStockRecord(_ record: LocalTraceRecord, adjustStock: Bool) {
+        if adjustStock,
+           let drugID = record.drugID,
+           let drug = activeDrugs.first(where: { $0.id == drugID }),
+           let current = drug.remainingStock, current.isFinite {
+            drug.remainingStock = max(0, ((current - record.addedQuantity) * 100).rounded() / 100)
+            drug.updatedAt = .now
+        }
+        record.deletedAt = .now
+        record.updatedAt = .now
+        try? context.save()
+        Task { try? await ReminderService.refresh(context: context) }
     }
 
     private func quickAdjustStock(_ drug: LocalDrug, delta: Double) {
@@ -1776,7 +1787,13 @@ struct StockRecordEditorSheet: View {
                 }
 
                 Section {
-                    Button("删除此入库批次记录", role: .destructive) {
+                    Button(syncStockDelta && linkedDrug != nil ? "删除此入库批次并回退库存" : "删除此入库批次记录", role: .destructive) {
+                        if syncStockDelta,
+                           let drug = linkedDrug,
+                           let current = drug.remainingStock, current.isFinite {
+                            drug.remainingStock = max(0, ((current - record.addedQuantity) * 100).rounded() / 100)
+                            drug.updatedAt = .now
+                        }
                         record.deletedAt = .now
                         record.updatedAt = .now
                         try? context.save()

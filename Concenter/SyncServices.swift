@@ -459,7 +459,38 @@ enum WebDAVSyncService {
         }
         let referenced = Set(drugs.filter { $0.deletedAt == nil }.compactMap(\.pdfFilename))
         pdfs = pdfs.filter { referenced.contains($0.key) }
-        let traceRecords = newer(local.traceRecords ?? [], remote.traceRecords ?? [], id: { $0.traceCode }, date: \.updatedAt)
+        let localTraces = local.traceRecords ?? []
+        let remoteTraces = remote.traceRecords ?? []
+        let traceRecords = newer(localTraces, remoteTraces, id: { $0.traceCode }, date: \.updatedAt)
+
+        // Preserve concurrent stock-in / batch-delete deltas from the non-winning side so two devices
+        // scanning new boxes concurrently never lose one side's stock increment.
+        let localTracesByCode = Dictionary(localTraces.map { ($0.traceCode, $0) }, uniquingKeysWith: { first, _ in first })
+        let remoteTracesByCode = Dictionary(remoteTraces.map { ($0.traceCode, $0) }, uniquingKeysWith: { first, _ in first })
+        for idx in drugs.indices where drugs[idx].deletedAt == nil {
+            let drugID = drugs[idx].id
+            guard let localDrug = localDrugsByID[drugID], let remoteDrug = remoteDrugsByID[drugID] else { continue }
+            let remoteWon = remoteDrug.updatedAt > localDrug.updatedAt
+            let winnerTraces = remoteWon ? remoteTracesByCode : localTracesByCode
+            let loserTraces = remoteWon ? localTracesByCode : remoteTracesByCode
+
+            var delta: Double = 0
+            for (code, loserRecord) in loserTraces where loserRecord.drugID == drugID {
+                if let winnerRecord = winnerTraces[code] {
+                    if winnerRecord.deletedAt == nil, loserRecord.deletedAt != nil, loserRecord.updatedAt > winnerRecord.updatedAt {
+                        delta -= loserRecord.addedQuantity
+                    }
+                } else if loserRecord.deletedAt == nil {
+                    delta += loserRecord.addedQuantity
+                }
+            }
+            if abs(delta) > 0.0001 {
+                let base = (drugs[idx].remainingStock?.isFinite == true) ? (drugs[idx].remainingStock ?? 0) : 0
+                drugs[idx].remainingStock = max(0, ((base + delta) * 100).rounded() / 100)
+                drugs[idx].updatedAt = max(drugs[idx].updatedAt, .now)
+            }
+        }
+
         return SyncPackage(formatVersion: 2, exportedAt: .now, drugs: drugs, schedules: schedules, logs: logs, preferences: preferences, pdfs: pdfs, traceRecords: traceRecords)
     }
 

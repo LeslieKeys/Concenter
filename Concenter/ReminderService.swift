@@ -1,8 +1,10 @@
 import Foundation
+import os
 import UserNotifications
 import SwiftData
 
 enum ReminderService {
+    private static let logger = Logger(subsystem: "com.leslie.concenter", category: "ReminderService")
     static let categoryIdentifier = "MEDICATION_REMINDER"
     static let actionMarkTaken = "MARK_TAKEN"
     static let actionSnooze15 = "SNOOZE_15"
@@ -53,7 +55,7 @@ enum ReminderService {
 
     @MainActor static func schedule(_ schedule: LocalSchedule, context: ModelContext) async {
         do { try await refresh(context: context) }
-        catch { print("Reminder refresh failed: \(error.localizedDescription)") }
+        catch { logger.error("Reminder refresh failed: \(error.localizedDescription, privacy: .public)") }
     }
 
     /// Cancels all pending medication & snooze notifications and ends any active Live Activities.
@@ -118,6 +120,8 @@ enum ReminderService {
             }
         }
         // Schedule medication expiry alerts (30 days before, 7 days before, and on expiry day at 09:00)
+        // Kept in a separate queue so expiry notices never evict daily medication reminders.
+        var expiryRequests: [(date: Date, request: UNNotificationRequest)] = []
         let activeDrugsByID = Dictionary(
             ((try? context.fetch(FetchDescriptor<LocalDrug>())) ?? [])
                 .filter { $0.deletedAt == nil }
@@ -152,19 +156,19 @@ enum ReminderService {
                 let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: triggerDate)
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
                 let safeID = "\(record.traceCode.prefix(16))-\(leadDays)-g\(generation)"
-                requests.append((triggerDate, UNNotificationRequest(identifier: "expiry-\(safeID)", content: content, trigger: trigger)))
+                expiryRequests.append((triggerDate, UNNotificationRequest(identifier: "expiry-\(safeID)", content: content, trigger: trigger)))
             }
         }
 
         let otherCount = pending.filter { !$0.identifier.hasPrefix("schedule-") && !$0.identifier.hasPrefix("expiry-") }.count
         let availableSlots = max(0, 64 - otherCount)
-        let sortedRequests = requests.sorted(by: { $0.date < $1.date })
-        let didTruncate = sortedRequests.count > availableSlots && availableSlots >= 1
+        let sortedScheduleRequests = requests.sorted(by: { $0.date < $1.date })
+        let didTruncate = sortedScheduleRequests.count > availableSlots && availableSlots >= 1
         let scheduleLimit = didTruncate ? max(0, availableSlots - 1) : availableSlots
-        var scheduledItems = Array(sortedRequests.prefix(scheduleLimit))
+        var scheduledItems = Array(sortedScheduleRequests.prefix(scheduleLimit))
         if didTruncate {
             let refillDate = scheduledItems.last?.date.addingTimeInterval(60)
-                ?? sortedRequests.first?.date
+                ?? sortedScheduleRequests.first?.date
                 ?? now.addingTimeInterval(60)
             let refillContent = UNMutableNotificationContent()
             refillContent.title = "用药提醒需要续期"
@@ -178,6 +182,12 @@ enum ReminderService {
                 trigger: trigger
             )
             scheduledItems.append((refillDate, refillRequest))
+        }
+        // Use remaining notification slots for upcoming expiry reminders (soonest first)
+        let remainingSlots = max(0, availableSlots - scheduledItems.count)
+        if remainingSlots > 0 && !expiryRequests.isEmpty {
+            let sortedExpiry = expiryRequests.sorted(by: { $0.date < $1.date })
+            scheduledItems.append(contentsOf: sortedExpiry.prefix(remainingSlots))
         }
         for item in scheduledItems {
             guard generation == refreshGeneration else { return }
