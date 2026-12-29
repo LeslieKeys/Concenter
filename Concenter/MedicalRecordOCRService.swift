@@ -451,10 +451,16 @@ enum MedicalRecordParser {
     private enum ActiveSection {
         case none
         case chiefComplaint
-        case history
-        case exam
+        case presentHistory
+        case pastHistory
+        case drugAllergy
+        case mentalExam
+        case physicalExam
+        case auxiliaryExam
         case diagnosis
         case treatment
+        case labTest
+        case precautions
     }
 
     private enum PendingField {
@@ -465,8 +471,30 @@ enum MedicalRecordParser {
         case physician
     }
 
+    /// Canonical ordered section-header definitions (longer labels first so prefix matching is unambiguous).
+    nonisolated private static let sectionHeaderLabels: [(labels: [String], section: ActiveSection)] = [
+        (["主诉"], .chiefComplaint),
+        (["现病史"], .presentHistory),
+        (["既往史", "个人史", "家族史", "婚育史", "既往病史"], .pastHistory),
+        (["药物过敏史", "过敏史及不良反应", "药品过敏史", "过敏史", "过敏情况"], .drugAllergy),
+        (["精神检查", "精神状况检查", "心理检查"], .mentalExam),
+        (["体格检查", "专科检查", "一般检查", "体征检查", "查体"], .physicalExam),
+        (["辅助检查", "影像检查", "检查结果"], .auxiliaryExam),
+        (["临床诊断", "初步诊断", "门诊诊断", "中医诊断", "西医诊断", "补充诊断", "诊断意见", "诊断"], .diagnosis),
+        (["处理意见", "治疗意见", "治疗方案", "用药建议", "药物治疗", "西药处方", "中成药", "处方", "配药", "处置", "处理", "Rp", "RP"], .treatment),
+        (["实验室检查", "检验项目", "化验检查", "检验检查", "化验", "检验"], .labTest),
+        (["注意事项", "健康宣教", "健康指导", "随访建议", "用药注意", "生活指导", "医嘱及注意事项", "医嘱", "特别提示"], .precautions)
+    ]
+
+    nonisolated private static let physicianLabels: [String] = [
+        "医师签名", "医生签名", "接诊医师", "接诊医生", "主治医师", "主治医生",
+        "经治医师", "经治医生", "开单医师", "开单医生", "处方医师", "签名医师",
+        "医师", "医生", "签名"
+    ]
+
     nonisolated static func parse(rawText: String, knownDrugs: [String] = MedicalRecordOCRService.builtinClinicalVocabulary) -> ParsedMedicalRecord {
-        let rawLines = rawText
+        let preprocessed = splitInlineSectionHeaders(rawText)
+        let rawLines = preprocessed
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .components(separatedBy: "\n")
@@ -475,10 +503,16 @@ enum MedicalRecordParser {
 
         var result = ParsedMedicalRecord(rawText: rawText)
         var complaintLines: [String] = []
-        var historyLines: [String] = []
-        var examLines: [String] = []
+        var presentHistoryLines: [String] = []
+        var pastHistoryLines: [String] = []
+        var drugAllergyLines: [String] = []
+        var mentalExamLines: [String] = []
+        var physicalExamLines: [String] = []
+        var auxiliaryExamLines: [String] = []
         var diagnosisLines: [String] = []
         var treatmentLines: [String] = []
+        var labTestLines: [String] = []
+        var precautionLines: [String] = []
 
         var section: ActiveSection = .none
         var pendingField: PendingField = .none
@@ -491,8 +525,8 @@ enum MedicalRecordParser {
                 footerIndex = idx
             }
             if bodyStartIndex == rawLines.count {
-                let norm = normalizePunctuation(line)
-                if norm.hasPrefix("主诉") || norm.hasPrefix("现病史") || norm.hasPrefix("诊断") || norm.hasPrefix("临床诊断") || norm.hasPrefix("处理") || norm.hasPrefix("处方") {
+                let norm = stripLeadingMarginNoise(normalizePunctuation(line))
+                if matchSectionHeader(norm) != nil {
                     bodyStartIndex = idx
                 }
             }
@@ -505,14 +539,13 @@ enum MedicalRecordParser {
             }
 
             // 0. Resolve pending single-label field from the previous line (common in scanned table cells!)
-            if !looksLikeSectionHeader(line) {
+            if matchSectionHeader(line) == nil {
                 switch pendingField {
                 case .dateTime:
                     if let dt = extractDateTimeAndDepartment(from: line) {
                         if result.date == nil, let d = dt.date { result.date = d }
                         if result.time.isEmpty, let t = dt.time { result.time = t }
                         if result.department.isEmpty, let dept = dt.department { result.department = dept }
-                        // Keep pendingField = .dateTime if we got date but still no time/department (multi-cell split)
                         if result.date != nil && !result.time.isEmpty && !result.department.isEmpty {
                             pendingField = .none
                         }
@@ -538,8 +571,9 @@ enum MedicalRecordParser {
                     }
                     pendingField = .none
                 case .physician:
-                    if result.physician.isEmpty, isLikelyChinesePersonName(line) {
-                        result.physician = cleanInlineValue(line)
+                    let candidate = cleanPhysicianName(line)
+                    if !candidate.isEmpty {
+                        result.physician = candidate
                         pendingField = .none
                         continue
                     }
@@ -547,18 +581,34 @@ enum MedicalRecordParser {
                 case .none:
                     break
                 }
+            } else {
+                pendingField = .none
             }
 
             // 1. Hospital name (e.g., "上海市精神卫生中心门诊记录单")
-            if result.hospital.isEmpty, let hospital = extractHospital(from: line) {
+            if result.hospital.isEmpty, idx <= bodyStartIndex, let hospital = extractHospital(from: line) {
                 result.hospital = hospital
                 if line.contains("记录单") || line.contains("门诊病历") || line.contains("病历单") || line.contains("处方笺") {
                     continue
                 }
             }
 
-            // 2. Date / Time / Trailing Department (supports single-line, multi-cell split, and standalone time)
-            if let rest = extractAfterLabel(line, labels: ["日期时间", "就诊日期", "就诊时间", "开具日期", "挂号时间", "接诊时间"]) {
+            // 2. Explicit physician signature / doctor label (can appear in header OR at the very bottom!)
+            if let doc = extractAfterLabel(line, labels: physicianLabels, allowSpaceSeparator: true) {
+                let cleaned = cleanPhysicianName(doc)
+                if cleaned.isEmpty {
+                    pendingField = .physician
+                } else {
+                    // Prefer explicit trailing "医师签名" over earlier header doctor if present
+                    if result.physician.isEmpty || line.contains("签名") {
+                        result.physician = cleaned
+                    }
+                }
+                continue
+            }
+
+            // 3. Date / Time / Trailing Department (supports single-line, multi-cell split, and standalone time)
+            if let rest = extractAfterLabel(line, labels: ["日期时间", "就诊日期", "就诊时间", "开具日期", "挂号时间", "接诊时间", "诊疗日期"], allowSpaceSeparator: true) {
                 if rest.isEmpty {
                     pendingField = .dateTime
                     continue
@@ -585,8 +635,8 @@ enum MedicalRecordParser {
                 }
             }
 
-            // 3. Explicit department label (inline or next-line value)
-            if result.department.isEmpty, let dept = extractAfterLabel(line, labels: ["就诊科室", "门诊科室", "挂号科室", "临床科室", "科室", "科别"]) {
+            // 4. Explicit department label (inline, space-separated, or next-line value)
+            if result.department.isEmpty, let dept = extractAfterLabel(line, labels: ["就诊科室", "门诊科室", "挂号科室", "临床科室", "科室", "科别"], allowSpaceSeparator: true) {
                 let cleaned = cleanInlineValue(dept)
                 if cleaned.isEmpty {
                     pendingField = .department
@@ -596,18 +646,7 @@ enum MedicalRecordParser {
                 continue
             }
 
-            // 4. Explicit physician label (inline or next-line value)
-            if result.physician.isEmpty, let doc = extractAfterLabel(line, labels: ["接诊医师", "接诊医生", "主治医师", "主治医生", "经治医师", "开单医师", "处方医师", "医师", "医生", "签名"]) {
-                let cleaned = cleanInlineValue(doc)
-                if cleaned.isEmpty {
-                    pendingField = .physician
-                } else {
-                    result.physician = cleaned
-                }
-                continue
-            }
-
-            // 5. Header-zone standalone department fallback (e.g., "成瘾和疼痛", "心身医学科", "神经内科门诊")
+            // 5. Header-zone standalone department fallback
             if idx < bodyStartIndex && result.department.isEmpty && !isMetadataNoiseLine(line) && isLikelyDepartmentName(line) {
                 result.department = cleanInlineValue(line)
                 continue
@@ -618,50 +657,37 @@ enum MedicalRecordParser {
                 continue
             }
 
-            // 7. Section headers
-            if let rest = extractAfterLabel(line, labels: ["主诉"]) {
-                section = .chiefComplaint
+            // 7. Match any of the 11 clinical section headers
+            if let matched = matchSectionHeader(line) {
+                section = matched.section
                 pendingField = .none
-                if !rest.isEmpty { complaintLines.append(rest) }
-                continue
-            }
-            if let rest = extractAfterLabel(line, labels: ["现病史", "既往史", "病史"]) {
-                section = .history
-                pendingField = .none
-                let label = line.hasPrefix("既往史") ? "既往史：" : "现病史："
-                if !rest.isEmpty { historyLines.append(label + rest) }
-                continue
-            }
-            if let rest = extractAfterLabel(line, labels: ["精神检查", "体格检查", "辅助检查", "专科检查", "查体"]) {
-                section = .exam
-                pendingField = .none
-                if let colonIdx = line.firstIndex(of: ":") {
-                    let prefix = String(line[..<colonIdx])
-                    if !rest.isEmpty && rest != "未查" {
-                        examLines.append("\(prefix)：\(rest)")
-                    }
+                if !matched.rest.isEmpty {
+                    appendLine(
+                        matched.rest,
+                        to: section,
+                        complaint: &complaintLines,
+                        presentHistory: &presentHistoryLines,
+                        pastHistory: &pastHistoryLines,
+                        drugAllergy: &drugAllergyLines,
+                        mentalExam: &mentalExamLines,
+                        physicalExam: &physicalExamLines,
+                        auxiliaryExam: &auxiliaryExamLines,
+                        diagnosis: &diagnosisLines,
+                        treatment: &treatmentLines,
+                        labTest: &labTestLines,
+                        precautions: &precautionLines
+                    )
                 }
                 continue
             }
-            if let rest = extractAfterLabel(line, labels: ["临床诊断", "初步诊断", "门诊诊断", "中医诊断", "西医诊断", "诊断"]) {
-                section = .diagnosis
-                pendingField = .none
-                if !rest.isEmpty { diagnosisLines.append(rest) }
-                continue
-            }
-            if let rest = extractAfterLabel(line, labels: ["处理意见", "治疗意见", "用药建议", "药物治疗", "西药处方", "中成药", "处方", "医嘱", "配药", "处置", "处理", "建议", "Rp", "RP"]) {
-                section = .treatment
-                pendingField = .none
-                if !rest.isEmpty { treatmentLines.append(rest) }
-                continue
-            }
 
-            // 8. Physician signature heuristic near footer
-            let nearFooter = (footerIndex != nil && idx < footerIndex! && idx >= max(0, footerIndex! - 3))
+            // 8. Physician signature heuristic near footer (standalone name OR merged onto end of sick-leave/tail line)
+            let nearFooter = (footerIndex != nil && idx < footerIndex! && idx >= max(0, footerIndex! - 4))
                 || (footerIndex == nil && idx >= max(0, rawLines.count - 3))
             if nearFooter, result.physician.isEmpty {
-                if isLikelyChinesePersonName(line) {
-                    result.physician = line
+                let nameCandidate = cleanPhysicianName(line)
+                if !nameCandidate.isEmpty, nameCandidate == line.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    result.physician = nameCandidate
                     continue
                 }
                 if let split = splitTrailingPhysicianFromSickLeaveLine(line) {
@@ -670,38 +696,45 @@ enum MedicalRecordParser {
                 }
             }
 
-            // 9. Append continuation line to current active section
-            switch section {
-            case .chiefComplaint:
-                complaintLines.append(line)
-            case .history:
-                historyLines.append(line)
-            case .exam:
-                if line != "未查" && line != "未査" { examLines.append(line) }
-            case .diagnosis:
-                diagnosisLines.append(line)
-            case .treatment:
-                if let footerIndex, idx >= footerIndex { break }
-                treatmentLines.append(line)
-            case .none:
-                break
-            }
+            // 9. Append continuation line to active section
+            if let footerIndex, idx >= footerIndex { continue }
+            appendLine(
+                line,
+                to: section,
+                complaint: &complaintLines,
+                presentHistory: &presentHistoryLines,
+                pastHistory: &pastHistoryLines,
+                drugAllergy: &drugAllergyLines,
+                mentalExam: &mentalExamLines,
+                physicalExam: &physicalExamLines,
+                auxiliaryExam: &auxiliaryExamLines,
+                diagnosis: &diagnosisLines,
+                treatment: &treatmentLines,
+                labTest: &labTestLines,
+                precautions: &precautionLines
+            )
         }
 
-        // Format readable Chief Complaint / History / Exam blocks
+        // Compose formatted clinical summary (主诉 / 现病史 / 既往史 / 药物过敏史 / 精神检查 / 体格检查 / 辅助检查)
         result.chiefComplaint = formatClinicalSummary(
             complaintLines: complaintLines,
-            historyLines: historyLines,
-            examLines: examLines
+            presentHistoryLines: presentHistoryLines,
+            pastHistoryLines: pastHistoryLines,
+            drugAllergyLines: drugAllergyLines,
+            mentalExamLines: mentalExamLines,
+            physicalExamLines: physicalExamLines,
+            auxiliaryExamLines: auxiliaryExamLines
         )
 
-        // Format readable Diagnosis list
+        // Compose formatted Diagnosis
         result.diagnosis = formatDiagnosis(diagnosisLines)
 
-        // Format Prescriptions & Medical Orders with one numbered item per drug + numbered orders
-        let fullNarrativeForDrugScan = (historyLines + treatmentLines).joined(separator: "\n")
+        // Compose formatted Prescriptions, Treatment, Lab Tests & Precautions (each drug & item cleanly numbered)
+        let fullNarrativeForDrugScan = (presentHistoryLines + treatmentLines).joined(separator: "\n")
         result.prescriptions = formatPrescriptionsAndOrders(
             treatmentLines: treatmentLines,
+            labTestLines: labTestLines,
+            precautionLines: precautionLines,
             fullClinicalText: fullNarrativeForDrugScan,
             knownDrugs: knownDrugs
         )
@@ -709,40 +742,90 @@ enum MedicalRecordParser {
         return result
     }
 
+    nonisolated private static func appendLine(
+        _ line: String,
+        to section: ActiveSection,
+        complaint: inout [String],
+        presentHistory: inout [String],
+        pastHistory: inout [String],
+        drugAllergy: inout [String],
+        mentalExam: inout [String],
+        physicalExam: inout [String],
+        auxiliaryExam: inout [String],
+        diagnosis: inout [String],
+        treatment: inout [String],
+        labTest: inout [String],
+        precautions: inout [String]
+    ) {
+        switch section {
+        case .chiefComplaint: complaint.append(line)
+        case .presentHistory: presentHistory.append(line)
+        case .pastHistory: pastHistory.append(line)
+        case .drugAllergy: drugAllergy.append(line)
+        case .mentalExam: mentalExam.append(line)
+        case .physicalExam: physicalExam.append(line)
+        case .auxiliaryExam: auxiliaryExam.append(line)
+        case .diagnosis: diagnosis.append(line)
+        case .treatment: treatment.append(line)
+        case .labTest: labTest.append(line)
+        case .precautions: precautions.append(line)
+        case .none: break
+        }
+    }
+
+    /// Splits mid-line clinical section headers onto their own lines so compact hospital rows like
+    /// `"既往史：无 药物过敏史：否认"` or `"体格检查：未查 辅助检查：血常规正常 医师签名：王钰萍"`
+    /// are parsed accurately into separate sections.
+    nonisolated private static func splitInlineSectionHeaders(_ raw: String) -> String {
+        let allHeaderLabels = sectionHeaderLabels.flatMap(\.labels) + physicianLabels + [
+            "日期时间", "就诊日期", "就诊时间", "就诊科室", "门诊科室", "挂号科室", "科室", "科别"
+        ]
+        // Sort longest first so "药物过敏史" matches before "过敏史", "临床诊断" before "诊断", etc.
+        let sortedLabels = Array(Set(allHeaderLabels)).sorted { $0.count > $1.count }
+        let escaped = sortedLabels.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        // Match a header preceded by non-newline whitespace or sentence-ending punctuation (and followed by ":" / "：")
+        let pattern = "(?<=[^\\n])(?:[ \\t\\u3000]+|(?<=[。；;！!]))(\(escaped))(?=[:：])"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return regex.stringByReplacingMatches(in: raw, range: range, withTemplate: "\n$1")
+    }
+
+    nonisolated private static func matchSectionHeader(_ line: String) -> (section: ActiveSection, rest: String)? {
+        for entry in sectionHeaderLabels {
+            if let rest = extractAfterLabel(line, labels: entry.labels, allowSpaceSeparator: true) {
+                return (entry.section, rest)
+            }
+        }
+        return nil
+    }
+
     // MARK: - Readable Formatting
 
     nonisolated private static func formatClinicalSummary(
         complaintLines: [String],
-        historyLines: [String],
-        examLines: [String]
+        presentHistoryLines: [String],
+        pastHistoryLines: [String],
+        drugAllergyLines: [String],
+        mentalExamLines: [String],
+        physicalExamLines: [String],
+        auxiliaryExamLines: [String]
     ) -> String {
         var blocks: [String] = []
-        let mainComplaint = cleanProse(joinParagraphLines(complaintLines))
-        if !mainComplaint.isEmpty {
-            blocks.append("【主诉】\n\(mainComplaint)")
-        }
-
-        let rawHistory = cleanProse(joinParagraphLines(historyLines))
-        if !rawHistory.isEmpty {
-            let body = rawHistory
-                .replacingOccurrences(of: "^现病史[:：]\\s*", with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !body.isEmpty {
-                blocks.append("【现病史】\n\(body)")
+        let ordered: [(title: String, lines: [String])] = [
+            ("【主诉】", complaintLines),
+            ("【现病史】", presentHistoryLines),
+            ("【既往史】", pastHistoryLines),
+            ("【药物过敏史】", drugAllergyLines),
+            ("【精神检查】", mentalExamLines),
+            ("【体格检查】", physicalExamLines),
+            ("【辅助检查】", auxiliaryExamLines)
+        ]
+        for item in ordered {
+            let text = cleanProse(joinParagraphLines(item.lines))
+            if !text.isEmpty {
+                blocks.append("\(item.title)\n\(text)")
             }
         }
-
-        let rawExam = cleanProse(joinParagraphLines(examLines))
-        if !rawExam.isEmpty {
-            let body = rawExam
-                .replacingOccurrences(of: "^(?:精神检查|体格检查|辅助检查|专科检查|查体)[:：]\\s*", with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let heading = rawExam.hasPrefix("精神检查") ? "【精神检查】" : "【检查所见】"
-            if !body.isEmpty {
-                blocks.append("\(heading)\n\(body)")
-            }
-        }
-
         return blocks.joined(separator: "\n\n")
     }
 
@@ -759,20 +842,24 @@ enum MedicalRecordParser {
         return unique.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
     }
 
-    /// Formats prescriptions & doctor orders cleanly:
-    /// - Extracts each medication onto its own numbered line (`1. 药品名（剂量/用法）`)
-    /// - Splits narrative orders & numbered advice into cleanly numbered lines (`1. ...`, `2. ...`)
+    /// Formats prescriptions, treatment orders, lab tests & precautions cleanly:
+    /// - Extracts each medication onto its own numbered line (`1. 药品名 — 剂量/用法`)
+    /// - Numbers each section (`【处理 / 医嘱】`, `【检验】`, `【注意事项】`) clearly for easy reading.
     nonisolated private static func formatPrescriptionsAndOrders(
         treatmentLines: [String],
+        labTestLines: [String],
+        precautionLines: [String],
         fullClinicalText: String,
         knownDrugs: [String]
     ) -> String {
-        let (extractedMedications, remainingOrderLines) = extractMedicationLines(
+        let (extractedMedications, remainingTreatmentLines) = extractMedicationLines(
             treatmentLines: treatmentLines,
             fullClinicalText: fullClinicalText,
             knownDrugs: knownDrugs
         )
-        let orderItems = extractNumberedOrderItems(from: remainingOrderLines)
+        let orderItems = extractNumberedOrderItems(from: remainingTreatmentLines)
+        let labItems = extractNumberedOrderItems(from: labTestLines)
+        let precautionItems = extractNumberedOrderItems(from: precautionLines)
 
         var sections: [String] = []
         if !extractedMedications.isEmpty {
@@ -786,7 +873,21 @@ enum MedicalRecordParser {
             let orderBlock = orderItems.enumerated()
                 .map { "\($0.offset + 1). \($0.element)" }
                 .joined(separator: "\n")
-            sections.append("【医嘱与处理】\n\(orderBlock)")
+            sections.append("【处理 / 医嘱】\n\(orderBlock)")
+        }
+
+        if !labItems.isEmpty {
+            let labBlock = labItems.enumerated()
+                .map { "\($0.offset + 1). \($0.element)" }
+                .joined(separator: "\n")
+            sections.append("【检验】\n\(labBlock)")
+        }
+
+        if !precautionItems.isEmpty {
+            let noteBlock = precautionItems.enumerated()
+                .map { "\($0.offset + 1). \($0.element)" }
+                .joined(separator: "\n")
+            sections.append("【注意事项】\n\(noteBlock)")
         }
 
         return sections.joined(separator: "\n\n")
@@ -1025,7 +1126,7 @@ enum MedicalRecordParser {
                     foundTime = String(format: "%02d:%02d", h, min)
                 }
                 if let trailing = group(6),
-                   !["星期", "周", "门诊记录", "记录", "日期", "时间", "是否"].contains(where: { trailing.hasPrefix($0) }) {
+                   !["星期", "周", "门诊记录", "记录", "日期", "时间", "是否", "就诊科室", "门诊科室", "挂号科室", "科室", "科别"].contains(where: { trailing.hasPrefix($0) }) {
                     foundDepartment = trailing
                 }
             }
@@ -1086,7 +1187,7 @@ enum MedicalRecordParser {
         return knownDepts.contains { trimmed.contains($0) }
     }
 
-    nonisolated private static func extractAfterLabel(_ line: String, labels: [String]) -> String? {
+    nonisolated private static func extractAfterLabel(_ line: String, labels: [String], allowSpaceSeparator: Bool = false) -> String? {
         for label in labels {
             if line.hasPrefix("\(label):") {
                 return String(line.dropFirst(label.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1094,8 +1195,23 @@ enum MedicalRecordParser {
             if line == label {
                 return ""
             }
+            if allowSpaceSeparator, line.hasPrefix("\(label) ") {
+                return String(line.dropFirst(label.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
         return nil
+    }
+
+    nonisolated private static func cleanPhysicianName(_ raw: String) -> String {
+        var text = cleanInlineValue(raw)
+        // Strip trailing date / time / stamp noise sometimes printed next to signature
+        if let regex = try? NSRegularExpression(pattern: "\\s*(?:20\\d{2}[-/\\.年].*|\\d{1,2}:\\d{2}.*|[（(].*[)）])$") {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard isLikelyChinesePersonName(text) else { return "" }
+        return text
     }
 
     nonisolated private static func cleanInlineValue(_ value: String) -> String {
