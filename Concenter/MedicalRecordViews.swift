@@ -208,10 +208,13 @@ struct CaseRecordsView: View {
         .onAppear {
             if templateURL == nil { templateURL = XLSXTemplateGenerator.caseTemplateURL() }
         }
-        .sheet(isPresented: $showingOCR) {
+        .sheet(isPresented: $showingOCR, onDismiss: {
+            if ocrPrefilledRecord != nil {
+                showingAdd = true
+            }
+        }) {
             MedicalRecordOCRSheet { parsed in
                 ocrPrefilledRecord = parsed
-                showingAdd = true
             }
         }
         .sheet(isPresented: $showingAdd, onDismiss: {
@@ -634,8 +637,7 @@ struct CaseDetailView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                        Text(record.prescriptions)
-                            .font(.body)
+                        formattedClinicalContentView(record.prescriptions, tint: .teal)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -715,17 +717,63 @@ struct CaseDetailView: View {
     }
 
     private func detailBlock(title: String, icon: String, tint: Color, content: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             Label(title, systemImage: icon)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(tint)
-            Text(content)
-                .font(.body)
+            formattedClinicalContentView(content, tint: tint)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
         .concenterGlassCard(tint: tint)
+    }
+
+    @ViewBuilder
+    private func formattedClinicalContentView(_ text: String, tint: Color) -> some View {
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: 2)
+                } else if trimmed.hasPrefix("【") && trimmed.hasSuffix("】") {
+                    Text(trimmed)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tint)
+                        .padding(.top, 2)
+                } else if let numbered = parseNumberedItem(trimmed) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(numbered.index)
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(tint)
+                            .frame(minWidth: 20, minHeight: 20)
+                            .background(tint.opacity(0.14), in: Circle())
+                            .padding(.top, 1)
+                        Text(numbered.body)
+                            .font(.body)
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text(trimmed)
+                        .font(.body)
+                        .lineSpacing(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func parseNumberedItem(_ line: String) -> (index: String, body: String)? {
+        guard let regex = try? NSRegularExpression(pattern: "^(\\d+)[\\.、)）]\\s*(.+)$") else { return nil }
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        guard let match = regex.firstMatch(in: line, range: range),
+              let rIdx = Range(match.range(at: 1), in: line),
+              let rBody = Range(match.range(at: 2), in: line) else { return nil }
+        return (String(line[rIdx]), String(line[rBody]))
     }
 }
 
@@ -878,15 +926,15 @@ struct CaseEditorView: View {
                 }
 
                 Section("诊疗内容") {
-                    TextField("主诉（症状与持续时间）", text: $chiefComplaint, axis: .vertical)
-                        .lineLimit(2...5)
+                    TextField("主诉与病史", text: $chiefComplaint, axis: .vertical)
+                        .lineLimit(3...10)
                     TextField("临床诊断", text: $diagnosis, axis: .vertical)
-                        .lineLimit(2...5)
+                        .lineLimit(2...6)
                 }
 
                 Section {
-                    TextField("处方药品与医嘱", text: $prescriptions, axis: .vertical)
-                        .lineLimit(3...8)
+                    TextField("处方药品（每种一列编号）与医嘱", text: $prescriptions, axis: .vertical)
+                        .lineLimit(4...14)
                     if !activeDrugs.isEmpty {
                         Menu {
                             ForEach(activeDrugs) { drug in
@@ -949,12 +997,26 @@ struct CaseEditorView: View {
     private func appendDrugToPrescriptions(_ drug: LocalDrug) {
         let entry: String
         if let spec = drug.specification?.trimmingCharacters(in: .whitespacesAndNewlines), !spec.isEmpty {
-            entry = "\(drug.displayName)（\(spec)）"
+            entry = "\(drug.displayName) — \(spec)"
         } else {
             entry = drug.displayName
         }
         let current = prescriptions.trimmingCharacters(in: .whitespacesAndNewlines)
-        prescriptions = current.isEmpty ? entry : "\(current)\n\(entry)"
+        if current.isEmpty {
+            prescriptions = "【处方 / 涉及药品】\n1. \(entry)"
+            return
+        }
+        // Compute next sequential number in existing numbered lines
+        let lines = current.components(separatedBy: "\n")
+        var maxNum = 0
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let dot = trimmed.firstIndex(of: "."),
+               let n = Int(trimmed[..<dot]) {
+                maxNum = max(maxNum, n)
+            }
+        }
+        prescriptions = "\(current)\n\(maxNum + 1). \(entry)"
     }
 
     private func save() {
@@ -1341,14 +1403,15 @@ struct MedicalRecordOCRSheet: View {
     private func previewRow(_ label: String, _ value: String) -> some View {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(label)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text(trimmed)
                     .font(.caption)
+                    .lineSpacing(3)
                     .foregroundStyle(.primary)
-                    .lineLimit(4)
+                    .lineLimit(12)
             }
         }
     }

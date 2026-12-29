@@ -46,6 +46,8 @@ enum MedicalRecordOCRService {
         "托莫西汀", "舍曲林", "氟西汀", "帕罗西汀", "西酞普兰", "艾司西酞普兰",
         "文拉法辛", "度洛西汀", "米氮平", "曲唑酮", "阿立哌唑", "奥氮平",
         "利培酮", "丙戊酸钠", "拉莫三嗪", "碳酸锂", "普瑞巴林", "加巴喷丁",
+        "阿莫西林", "布洛芬", "对乙酰氨基酚", "奥美拉唑", "二甲双胍", "阿托伐他汀",
+        "氯雷他定", "西替利嗪", "孟鲁司特钠", "布地奈德", "沙丁胺醇",
         "心电图", "血常规", "生化常规", "肝肾功能", "注意缺陷与多动障碍"
     ]
 
@@ -55,32 +57,22 @@ enum MedicalRecordOCRService {
         removeRedStamps: Bool = true,
         customWords: [String] = []
     ) async throws -> ParsedMedicalRecord {
-        var pageTexts: [String] = []
-        var usedLiveText = false
         let lexicon = mergedVocabulary(customWords: customWords)
-
+        var cgImages: [CGImage] = []
         for image in images {
             guard let cgImage = normalizedCGImage(from: image) else {
                 throw MedicalRecordOCRError.invalidImage
             }
-            let (text, isLiveText) = try await recognizePage(
-                cgImage: cgImage,
-                removeRedStamps: removeRedStamps,
-                customWords: lexicon
-            )
-            if isLiveText { usedLiveText = true }
-            let cleaned = MedicalOCRTextNormalizer.normalize(text, customDrugNames: customWords)
-            if !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                pageTexts.append(cleaned)
-            }
+            cgImages.append(cgImage)
         }
-        let combined = pageTexts.joined(separator: "\n")
-        guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw MedicalRecordOCRError.noTextDetected
-        }
-        var parsed = MedicalRecordParser.parse(rawText: combined)
-        parsed.engineDescription = usedLiveText ? "iOS 原生实况文本（Live Text）" : "iOS Vision 离线引擎"
-        return parsed
+        return try await recognizeCGImages(
+            cgImages,
+            removeRedStamps: removeRedStamps,
+            customWords: customWords,
+            lexicon: lexicon,
+            liveTextLabel: "iOS 原生实况文本（Live Text）",
+            visionLabel: "iOS Vision 离线引擎"
+        )
     }
 
     /// Renders `UIImage` into an upright `.up` `CGImage` so pixel filters and VisionKit always match visual orientation.
@@ -106,18 +98,46 @@ enum MedicalRecordOCRService {
         removeRedStamps: Bool = true,
         customWords: [String] = []
     ) async throws -> ParsedMedicalRecord {
-        var pageTexts: [String] = []
-        var usedLiveText = false
         let lexicon = mergedVocabulary(customWords: customWords)
-
+        var cgImages: [CGImage] = []
         for image in images {
             var rect = CGRect(origin: .zero, size: image.size)
             guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
                 throw MedicalRecordOCRError.invalidImage
             }
-            let (text, isLiveText) = try await recognizePage(
-                cgImage: cgImage,
-                removeRedStamps: removeRedStamps,
+            cgImages.append(cgImage)
+        }
+        return try await recognizeCGImages(
+            cgImages,
+            removeRedStamps: removeRedStamps,
+            customWords: customWords,
+            lexicon: lexicon,
+            liveTextLabel: "原生实况文本（Live Text）",
+            visionLabel: "Vision 离线引擎"
+        )
+    }
+    #endif
+
+    nonisolated private static func recognizeCGImages(
+        _ cgImages: [CGImage],
+        removeRedStamps: Bool,
+        customWords: [String],
+        lexicon: [String],
+        liveTextLabel: String,
+        visionLabel: String
+    ) async throws -> ParsedMedicalRecord {
+        var pageTexts: [String] = []
+        var preparedImages: [CGImage] = []
+        var usedLiveText = false
+
+        for cgImage in cgImages {
+            let prepared = await Task.detached(priority: .userInitiated) {
+                enhanceDocumentImage(cgImage, removeRedStamps: removeRedStamps) ?? cgImage
+            }.value
+            preparedImages.append(prepared)
+
+            let (text, isLiveText) = try await recognizePreparedPage(
+                preparedImage: prepared,
                 customWords: lexicon
             )
             if isLiveText { usedLiveText = true }
@@ -126,15 +146,45 @@ enum MedicalRecordOCRService {
                 pageTexts.append(cleaned)
             }
         }
+
         let combined = pageTexts.joined(separator: "\n")
         guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MedicalRecordOCRError.noTextDetected
         }
-        var parsed = MedicalRecordParser.parse(rawText: combined)
-        parsed.engineDescription = usedLiveText ? "原生实况文本（Live Text）" : "Vision 离线引擎"
+
+        var parsed = MedicalRecordParser.parse(rawText: combined, knownDrugs: lexicon)
+        parsed.engineDescription = usedLiveText ? liveTextLabel : visionLabel
+
+        // Dual-engine header backfill: if Live Text missed any header metadata (date/time/department/hospital/physician)
+        // due to table-column splitting, run a targeted Vision row-reconstructed pass to backfill missing fields.
+        let missingHeaderFields = parsed.date == nil
+            || parsed.time.isEmpty
+            || parsed.department.isEmpty
+            || parsed.hospital.isEmpty
+            || parsed.physician.isEmpty
+        if usedLiveText && missingHeaderFields {
+            var visionPages: [String] = []
+            for prepared in preparedImages {
+                if let vText = try? await performVisionOCR(cgImage: prepared, orientation: .up, customWords: lexicon) {
+                    let norm = MedicalOCRTextNormalizer.normalize(vText, customDrugNames: customWords)
+                    if !norm.isEmpty { visionPages.append(norm) }
+                }
+            }
+            if !visionPages.isEmpty {
+                let visionParsed = MedicalRecordParser.parse(rawText: visionPages.joined(separator: "\n"), knownDrugs: lexicon)
+                if parsed.date == nil { parsed.date = visionParsed.date }
+                if parsed.time.isEmpty { parsed.time = visionParsed.time }
+                if parsed.department.isEmpty { parsed.department = visionParsed.department }
+                if parsed.hospital.isEmpty { parsed.hospital = visionParsed.hospital }
+                if parsed.physician.isEmpty { parsed.physician = visionParsed.physician }
+                if parsed.diagnosis.isEmpty { parsed.diagnosis = visionParsed.diagnosis }
+                if parsed.chiefComplaint.isEmpty { parsed.chiefComplaint = visionParsed.chiefComplaint }
+                if parsed.prescriptions.isEmpty { parsed.prescriptions = visionParsed.prescriptions }
+            }
+        }
+
         return parsed
     }
-    #endif
 
     nonisolated private static func mergedVocabulary(customWords: [String]) -> [String] {
         var seen = Set<String>()
@@ -148,15 +198,10 @@ enum MedicalRecordOCRService {
         return result
     }
 
-    nonisolated static func recognizePage(
-        cgImage: CGImage,
-        removeRedStamps: Bool,
+    nonisolated private static func recognizePreparedPage(
+        preparedImage: CGImage,
         customWords: [String]
     ) async throws -> (text: String, usedLiveText: Bool) {
-        let preparedImage = await Task.detached(priority: .userInitiated) {
-            enhanceDocumentImage(cgImage, removeRedStamps: removeRedStamps) ?? cgImage
-        }.value
-
         // 1. Prefer Apple's native iOS/macOS Live Text neural engine (VisionKit.ImageAnalyzer)
         #if canImport(VisionKit) && (os(iOS) || os(macOS))
         if ImageAnalyzer.isSupported {
@@ -166,7 +211,6 @@ enum MedicalRecordOCRService {
                 configuration.locales = ["zh-Hans", "en-US"]
                 let analysis: ImageAnalysis
                 #if os(iOS)
-                // Pass UIImage so VisionKit uses its optimal IOSurface/CVPixelBuffer pipeline on iOS.
                 let uiImage = UIImage(cgImage: preparedImage)
                 analysis = try await analyzer.analyze(uiImage, configuration: configuration)
                 #else
@@ -192,7 +236,7 @@ enum MedicalRecordOCRService {
     }
 
     /// Enhances medical record photos before OCR:
-    /// 1) Smoothly suppresses red hospital stamp ink (using the Red channel transmittance) without touching normal black text or paper;
+    /// 1) Smoothly suppresses red hospital stamp ink (using Red-channel transmittance) without altering normal black text or paper;
     /// 2) Lanczos-upscales low-resolution photos (< 2200 px) with gentle unsharp masking so small Chinese characters decode accurately.
     nonisolated static func enhanceDocumentImage(_ cgImage: CGImage, removeRedStamps: Bool) -> CGImage? {
         let width = cgImage.width
@@ -323,7 +367,7 @@ enum MedicalRecordOCRService {
     }
 }
 
-// MARK: - Medical OCR Post-Normalizer (Traditional Variant & Pharmacopoeia Homoglyph Cleanup)
+// MARK: - Medical OCR Post-Normalizer (Traditional Variant & Clinical Homoglyph Cleanup)
 
 enum MedicalOCRTextNormalizer {
     nonisolated private static let glyphReplacements: [(String, String)] = [
@@ -334,14 +378,24 @@ enum MedicalOCRTextNormalizer {
         ("劑量", "剂量"), ("驚厥", "惊厥"), ("癲癇", "癫痫"),
         ("氯硝西洋", "氯硝西泮"), ("劳拉西洋", "劳拉西泮"), ("地西洋", "地西泮"), ("奥沙西洋", "奥沙西泮"),
         ("有佐匹克隆", "右佐匹克隆"), ("瓶伏沙明", "氟伏沙明"), ("氣休沙明", "氟伏沙明"),
+        ("喹晓平", "喹硫平"), ("隆硫平", "喹硫平"), ("隆碗平", "喹硫平"),
         ("思话思", "思诺思"), ("赈甲酯", "哌甲酯"),
-        ("谵安", "谵妄"), ("心吧图", "心电图"), ("心心图", "心电图"), ("心屯图", "心电图"),
+        ("幻觉安想", "幻觉妄想"), ("自知万部分", "自知力部分"), ("驱体不适", "躯体不适"),
+        ("谵安", "谵妄"), ("晨颤", "震颤"), ("惠者", "患者"), ("建这", "建议"),
+        ("必婆时", "必要时"), ("血液学指杯", "血液学指标"),
+        ("心吧图", "心电图"), ("心心图", "心电图"), ("心屯图", "心电图"),
         ("过敏性哮瑞", "过敏性哮喘"), ("过敏性哮嘴", "过敏性哮喘"),
-        ("病假参天", "病假叁天"), ("定期米院复诊", "定期来院复诊")
+        ("病假参天", "病假叁天"), ("定期米院复诊", "定期来院复诊"),
+        ("定期米院复珍", "定期来院复诊")
     ]
 
     nonisolated static func normalize(_ raw: String, customDrugNames: [String] = []) -> String {
         var text = raw
+        // Collapse stray horizontal spaces inserted between adjacent Chinese characters by OCR (NEVER collapse newlines!)
+        if let cjkSpaceRegex = try? NSRegularExpression(pattern: "([\\u4e00-\\u9fa5])[ \\t\\u3000]+([\\u4e00-\\u9fa5])") {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = cjkSpaceRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1$2")
+        }
         for (wrong, right) in glyphReplacements {
             if text.contains(wrong) {
                 text = text.replacingOccurrences(of: wrong, with: right)
@@ -391,7 +445,7 @@ enum MedicalOCRTextNormalizer {
     }
 }
 
-// MARK: - Structured Parser for Chinese Outpatient Medical Records
+// MARK: - Structured Parser & Readable Formatter for Chinese Outpatient Medical Records
 
 enum MedicalRecordParser {
     private enum ActiveSection {
@@ -403,7 +457,15 @@ enum MedicalRecordParser {
         case treatment
     }
 
-    nonisolated static func parse(rawText: String) -> ParsedMedicalRecord {
+    private enum PendingField {
+        case none
+        case dateTime
+        case department
+        case hospital
+        case physician
+    }
+
+    nonisolated static func parse(rawText: String, knownDrugs: [String] = MedicalRecordOCRService.builtinClinicalVocabulary) -> ParsedMedicalRecord {
         let rawLines = rawText
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -419,74 +481,160 @@ enum MedicalRecordParser {
         var treatmentLines: [String] = []
 
         var section: ActiveSection = .none
+        var pendingField: PendingField = .none
         var footerIndex: Int? = nil
+        var bodyStartIndex: Int = rawLines.count
 
         for (idx, line) in rawLines.enumerated() {
-            if line.contains("本页以下空白") || line.contains("以下空白") || line.contains("空自无效") || line.contains("空白无效") {
+            if footerIndex == nil,
+               line.contains("本页以下空白") || line.contains("以下空白") || line.contains("空自无效") || line.contains("空白无效") {
                 footerIndex = idx
-                break
+            }
+            if bodyStartIndex == rawLines.count {
+                let norm = normalizePunctuation(line)
+                if norm.hasPrefix("主诉") || norm.hasPrefix("现病史") || norm.hasPrefix("诊断") || norm.hasPrefix("临床诊断") || norm.hasPrefix("处理") || norm.hasPrefix("处方") {
+                    bodyStartIndex = idx
+                }
             }
         }
 
         for (idx, originalLine) in rawLines.enumerated() {
             var line = stripLeadingMarginNoise(normalizePunctuation(originalLine))
-
             if isBoilerplateLine(line) {
                 continue
+            }
+
+            // 0. Resolve pending single-label field from the previous line (common in scanned table cells!)
+            if !looksLikeSectionHeader(line) {
+                switch pendingField {
+                case .dateTime:
+                    if let dt = extractDateTimeAndDepartment(from: line) {
+                        if result.date == nil, let d = dt.date { result.date = d }
+                        if result.time.isEmpty, let t = dt.time { result.time = t }
+                        if result.department.isEmpty, let dept = dt.department { result.department = dept }
+                        // Keep pendingField = .dateTime if we got date but still no time/department (multi-cell split)
+                        if result.date != nil && !result.time.isEmpty && !result.department.isEmpty {
+                            pendingField = .none
+                        }
+                        continue
+                    } else if result.department.isEmpty, isLikelyDepartmentName(line) {
+                        result.department = cleanInlineValue(line)
+                        pendingField = .none
+                        continue
+                    }
+                    pendingField = .none
+                case .department:
+                    if result.department.isEmpty, !line.isEmpty, !isMetadataNoiseLine(line) {
+                        result.department = cleanInlineValue(line)
+                        pendingField = .none
+                        continue
+                    }
+                    pendingField = .none
+                case .hospital:
+                    if result.hospital.isEmpty, let h = extractHospital(from: line) {
+                        result.hospital = h
+                        pendingField = .none
+                        continue
+                    }
+                    pendingField = .none
+                case .physician:
+                    if result.physician.isEmpty, isLikelyChinesePersonName(line) {
+                        result.physician = cleanInlineValue(line)
+                        pendingField = .none
+                        continue
+                    }
+                    pendingField = .none
+                case .none:
+                    break
+                }
             }
 
             // 1. Hospital name (e.g., "上海市精神卫生中心门诊记录单")
             if result.hospital.isEmpty, let hospital = extractHospital(from: line) {
                 result.hospital = hospital
-                if line.contains("记录单") || line.contains("门诊病历") || line.contains("病历单") {
+                if line.contains("记录单") || line.contains("门诊病历") || line.contains("病历单") || line.contains("处方笺") {
                     continue
                 }
             }
 
-            // 2. Date, time & trailing department (e.g., "日期时间: 2026-11-25 14:19:00成瘾和疼痛")
-            if let dt = extractDateTimeAndDepartment(from: line) {
+            // 2. Date / Time / Trailing Department (supports single-line, multi-cell split, and standalone time)
+            if let rest = extractAfterLabel(line, labels: ["日期时间", "就诊日期", "就诊时间", "开具日期", "挂号时间", "接诊时间"]) {
+                if rest.isEmpty {
+                    pendingField = .dateTime
+                    continue
+                }
+                if let dt = extractDateTimeAndDepartment(from: rest) {
+                    if result.date == nil, let d = dt.date { result.date = d }
+                    if result.time.isEmpty, let t = dt.time { result.time = t }
+                    if result.department.isEmpty, let dept = dt.department { result.department = dept }
+                    if result.time.isEmpty || result.department.isEmpty {
+                        pendingField = .dateTime
+                    }
+                    continue
+                }
+            }
+            if idx < bodyStartIndex, let dt = extractDateTimeAndDepartment(from: line) {
                 if result.date == nil, let d = dt.date { result.date = d }
                 if result.time.isEmpty, let t = dt.time { result.time = t }
                 if result.department.isEmpty, let dept = dt.department { result.department = dept }
-                if line.contains("日期时间") || line.contains("就诊日期") || line.contains("就诊时间") || isPureDateLine(line) {
+                if isPureDateOrTimeLine(line) || line.contains("日期") || line.contains("时间") {
+                    if result.time.isEmpty || result.department.isEmpty {
+                        pendingField = .dateTime
+                    }
                     continue
                 }
             }
 
-            // 3. Explicit department line
-            if result.department.isEmpty, let dept = extractAfterLabel(line, labels: ["就诊科室", "门诊科室", "挂号科室", "科室", "科别"]) {
-                result.department = cleanInlineValue(dept)
+            // 3. Explicit department label (inline or next-line value)
+            if result.department.isEmpty, let dept = extractAfterLabel(line, labels: ["就诊科室", "门诊科室", "挂号科室", "临床科室", "科室", "科别"]) {
+                let cleaned = cleanInlineValue(dept)
+                if cleaned.isEmpty {
+                    pendingField = .department
+                } else {
+                    result.department = cleaned
+                }
                 continue
             }
 
-            // 4. Explicit physician line
-            if result.physician.isEmpty, let doc = extractAfterLabel(line, labels: ["接诊医师", "接诊医生", "主治医师", "主治医生", "经治医师", "开单医师", "医师", "医生", "签名"]) {
+            // 4. Explicit physician label (inline or next-line value)
+            if result.physician.isEmpty, let doc = extractAfterLabel(line, labels: ["接诊医师", "接诊医生", "主治医师", "主治医生", "经治医师", "开单医师", "处方医师", "医师", "医生", "签名"]) {
                 let cleaned = cleanInlineValue(doc)
-                if !cleaned.isEmpty {
+                if cleaned.isEmpty {
+                    pendingField = .physician
+                } else {
                     result.physician = cleaned
-                    continue
                 }
+                continue
             }
 
-            // 5. Skip hospital metadata rows
+            // 5. Header-zone standalone department fallback (e.g., "成瘾和疼痛", "心身医学科", "神经内科门诊")
+            if idx < bodyStartIndex && result.department.isEmpty && !isMetadataNoiseLine(line) && isLikelyDepartmentName(line) {
+                result.department = cleanInlineValue(line)
+                continue
+            }
+
+            // 6. Skip hospital metadata rows
             if isMetadataNoiseLine(line) {
                 continue
             }
 
-            // 6. Section headers
+            // 7. Section headers
             if let rest = extractAfterLabel(line, labels: ["主诉"]) {
                 section = .chiefComplaint
+                pendingField = .none
                 if !rest.isEmpty { complaintLines.append(rest) }
                 continue
             }
             if let rest = extractAfterLabel(line, labels: ["现病史", "既往史", "病史"]) {
                 section = .history
+                pendingField = .none
                 let label = line.hasPrefix("既往史") ? "既往史：" : "现病史："
                 if !rest.isEmpty { historyLines.append(label + rest) }
                 continue
             }
             if let rest = extractAfterLabel(line, labels: ["精神检查", "体格检查", "辅助检查", "专科检查", "查体"]) {
                 section = .exam
+                pendingField = .none
                 if let colonIdx = line.firstIndex(of: ":") {
                     let prefix = String(line[..<colonIdx])
                     if !rest.isEmpty && rest != "未查" {
@@ -495,18 +643,20 @@ enum MedicalRecordParser {
                 }
                 continue
             }
-            if let rest = extractAfterLabel(line, labels: ["临床诊断", "初步诊断", "门诊诊断", "诊断"]) {
+            if let rest = extractAfterLabel(line, labels: ["临床诊断", "初步诊断", "门诊诊断", "中医诊断", "西医诊断", "诊断"]) {
                 section = .diagnosis
+                pendingField = .none
                 if !rest.isEmpty { diagnosisLines.append(rest) }
                 continue
             }
-            if let rest = extractAfterLabel(line, labels: ["处理意见", "治疗意见", "用药建议", "药物治疗", "西药处方", "中成药", "处方", "医嘱", "配药", "处置", "处理", "建议"]) {
+            if let rest = extractAfterLabel(line, labels: ["处理意见", "治疗意见", "用药建议", "药物治疗", "西药处方", "中成药", "处方", "医嘱", "配药", "处置", "处理", "建议", "Rp", "RP"]) {
                 section = .treatment
+                pendingField = .none
                 if !rest.isEmpty { treatmentLines.append(rest) }
                 continue
             }
 
-            // 7. Physician signature heuristic near footer (standalone name OR merged onto end of sick-leave line by Live Text)
+            // 8. Physician signature heuristic near footer
             let nearFooter = (footerIndex != nil && idx < footerIndex! && idx >= max(0, footerIndex! - 3))
                 || (footerIndex == nil && idx >= max(0, rawLines.count - 3))
             if nearFooter, result.physician.isEmpty {
@@ -520,7 +670,7 @@ enum MedicalRecordParser {
                 }
             }
 
-            // 8. Append continuation line to current active section
+            // 9. Append continuation line to current active section
             switch section {
             case .chiefComplaint:
                 complaintLines.append(line)
@@ -538,31 +688,263 @@ enum MedicalRecordParser {
             }
         }
 
-        var complaintSections: [String] = []
-        let mainComplaint = joinParagraphLines(complaintLines)
-        if !mainComplaint.isEmpty { complaintSections.append(mainComplaint) }
-        let historyText = joinParagraphLines(historyLines)
-        if !historyText.isEmpty { complaintSections.append(historyText) }
-        let examText = joinParagraphLines(examLines)
-        if !examText.isEmpty { complaintSections.append(examText) }
-        result.chiefComplaint = complaintSections.joined(separator: "\n")
+        // Format readable Chief Complaint / History / Exam blocks
+        result.chiefComplaint = formatClinicalSummary(
+            complaintLines: complaintLines,
+            historyLines: historyLines,
+            examLines: examLines
+        )
 
-        result.diagnosis = diagnosisLines
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " ;；,，")) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "；")
+        // Format readable Diagnosis list
+        result.diagnosis = formatDiagnosis(diagnosisLines)
 
-        result.prescriptions = formatTreatmentLines(treatmentLines)
+        // Format Prescriptions & Medical Orders with one numbered item per drug + numbered orders
+        let fullNarrativeForDrugScan = (historyLines + treatmentLines).joined(separator: "\n")
+        result.prescriptions = formatPrescriptionsAndOrders(
+            treatmentLines: treatmentLines,
+            fullClinicalText: fullNarrativeForDrugScan,
+            knownDrugs: knownDrugs
+        )
 
         return result
     }
 
-    // MARK: - Helpers
+    // MARK: - Readable Formatting
+
+    nonisolated private static func formatClinicalSummary(
+        complaintLines: [String],
+        historyLines: [String],
+        examLines: [String]
+    ) -> String {
+        var blocks: [String] = []
+        let mainComplaint = cleanProse(joinParagraphLines(complaintLines))
+        if !mainComplaint.isEmpty {
+            blocks.append("【主诉】\n\(mainComplaint)")
+        }
+
+        let rawHistory = cleanProse(joinParagraphLines(historyLines))
+        if !rawHistory.isEmpty {
+            let body = rawHistory
+                .replacingOccurrences(of: "^现病史[:：]\\s*", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty {
+                blocks.append("【现病史】\n\(body)")
+            }
+        }
+
+        let rawExam = cleanProse(joinParagraphLines(examLines))
+        if !rawExam.isEmpty {
+            let body = rawExam
+                .replacingOccurrences(of: "^(?:精神检查|体格检查|辅助检查|专科检查|查体)[:：]\\s*", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let heading = rawExam.hasPrefix("精神检查") ? "【精神检查】" : "【检查所见】"
+            if !body.isEmpty {
+                blocks.append("\(heading)\n\(body)")
+            }
+        }
+
+        return blocks.joined(separator: "\n\n")
+    }
+
+    nonisolated private static func formatDiagnosis(_ lines: [String]) -> String {
+        let items = lines
+            .flatMap { $0.components(separatedBy: CharacterSet(charactersIn: ";；\n")) }
+            .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，。;；"))) }
+            .filter { !$0.isEmpty }
+        var seen = Set<String>()
+        let unique = items.filter { seen.insert($0).inserted }
+        if unique.count <= 1 {
+            return unique.first ?? ""
+        }
+        return unique.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+    }
+
+    /// Formats prescriptions & doctor orders cleanly:
+    /// - Extracts each medication onto its own numbered line (`1. 药品名（剂量/用法）`)
+    /// - Splits narrative orders & numbered advice into cleanly numbered lines (`1. ...`, `2. ...`)
+    nonisolated private static func formatPrescriptionsAndOrders(
+        treatmentLines: [String],
+        fullClinicalText: String,
+        knownDrugs: [String]
+    ) -> String {
+        let (extractedMedications, remainingOrderLines) = extractMedicationLines(
+            treatmentLines: treatmentLines,
+            fullClinicalText: fullClinicalText,
+            knownDrugs: knownDrugs
+        )
+        let orderItems = extractNumberedOrderItems(from: remainingOrderLines)
+
+        var sections: [String] = []
+        if !extractedMedications.isEmpty {
+            let medBlock = extractedMedications.enumerated()
+                .map { "\($0.offset + 1). \($0.element)" }
+                .joined(separator: "\n")
+            sections.append("【处方 / 涉及药品】\n\(medBlock)")
+        }
+
+        if !orderItems.isEmpty {
+            let orderBlock = orderItems.enumerated()
+                .map { "\($0.offset + 1). \($0.element)" }
+                .joined(separator: "\n")
+            sections.append("【医嘱与处理】\n\(orderBlock)")
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// Extracts individual medications (one entry per drug, preserving dosage when found)
+    /// from explicit prescription lines or known drug mentions in the record, and returns remaining non-Rx order lines.
+    nonisolated private static func extractMedicationLines(
+        treatmentLines: [String],
+        fullClinicalText: String,
+        knownDrugs: [String]
+    ) -> (medications: [String], remainingOrderLines: [String]) {
+        var found: [(name: String, detail: String?)] = []
+        var remainingOrderLines: [String] = []
+
+        func recordDrug(name: String, detail: String?) {
+            let cleanName = name.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "、,，.。;；:：")))
+            guard cleanName.count >= 2 else { return }
+            // Deduplicate exact matches AND substring duplicates (e.g., skip "布洛芬" if "布洛芬缓释胶囊" already recorded, or skip "佐匹克隆" if "右佐匹克隆" already recorded)
+            if let existingIdx = found.firstIndex(where: { $0.name == cleanName || $0.name.contains(cleanName) }) {
+                if found[existingIdx].detail == nil, let detail, !detail.isEmpty {
+                    found[existingIdx].detail = detail
+                }
+                return
+            }
+            found.append((cleanName, detail))
+        }
+
+        // 1. Explicit prescription lines (e.g. "布洛芬缓释胶囊 0.3g × 1盒 疼痛时口服" or "1. 右佐匹克隆片 3mg × 1盒")
+        let explicitRxRegex = try? NSRegularExpression(
+            pattern: "^(?:\\d+[\\.、)）]\\s*)?([\\u4e00-\\u9fa5]{2,14}(?:缓释胶囊|肠溶胶囊|缓释片|肠溶片|分散片|咀嚼片|口腔崩解片|口服液|注射液|喷雾剂|气雾剂|滴眼液|软膏|贴剂|胶囊|颗粒|滴剂|片))(.*)$"
+        )
+        for line in treatmentLines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicitRxRegex,
+               let match = explicitRxRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+               let rName = Range(match.range(at: 1), in: trimmed),
+               let rRest = Range(match.range(at: 2), in: trimmed) {
+                let name = String(trimmed[rName])
+                let rest = String(trimmed[rRest]).trimmingCharacters(in: .whitespacesAndNewlines)
+                recordDrug(name: name, detail: rest.isEmpty ? nil : rest)
+            } else {
+                remainingOrderLines.append(line)
+            }
+        }
+
+        // 2. Match known drugs (from user's LocalDrug library + built-in pharmacopoeia) with optional preceding/following dosage
+        let sortedKnown = knownDrugs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 && !$0.hasSuffix("科") && !$0.contains("障碍") && !$0.contains("常规") && !$0.contains("功能") && $0 != "心电图" && $0 != "成瘾和疼痛" }
+            .sorted { $0.count > $1.count }
+
+        let scanText = fullClinicalText
+        for drug in sortedKnown {
+            guard scanText.contains(drug) else { continue }
+            let escaped = NSRegularExpression.escapedPattern(for: drug)
+            let prePattern = "(\\d+(?:\\.\\d+)?\\s*(?:mg|g|ml|mL|ug|μg|片|粒|袋|支))\\s*\(escaped)"
+            let postPattern = "\(escaped)\\s*[（(]?(\\d+(?:\\.\\d+)?\\s*(?:mg|g|ml|mL|ug|μg|片|粒|袋|支)[^，,。;；\\n]{0,12})[)）]?"
+            var doseDetail: String? = nil
+            if let regex = try? NSRegularExpression(pattern: prePattern, options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: scanText, range: NSRange(scanText.startIndex..<scanText.endIndex, in: scanText)),
+               let r = Range(match.range(at: 1), in: scanText) {
+                doseDetail = String(scanText[r]).replacingOccurrences(of: " ", with: "")
+            } else if let regex = try? NSRegularExpression(pattern: postPattern, options: [.caseInsensitive]),
+                      let match = regex.firstMatch(in: scanText, range: NSRange(scanText.startIndex..<scanText.endIndex, in: scanText)),
+                      let r = Range(match.range(at: 1), in: scanText) {
+                doseDetail = String(scanText[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            recordDrug(name: drug, detail: doseDetail)
+        }
+
+        let meds = found.map { item in
+            if let detail = item.detail, !detail.isEmpty {
+                return "\(item.name) — \(detail)"
+            }
+            return item.name
+        }
+        return (meds, remainingOrderLines)
+    }
+
+    /// Breaks treatment prose & numbered items into clean, readable, individually numbered advice lines.
+    nonisolated private static func extractNumberedOrderItems(from lines: [String]) -> [String] {
+        var rawBlocks: [String] = []
+        let numberedPrefix = try? NSRegularExpression(pattern: "^\\d+[\\.、)）]\\s*")
+
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let isExplicitNumbered = numberedPrefix?.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)) != nil
+            let startsNewBlock = isExplicitNumbered || trimmed.hasPrefix("病假") || trimmed.hasPrefix("注:") || trimmed.hasPrefix("注：")
+            if rawBlocks.isEmpty || startsNewBlock {
+                rawBlocks.append(trimmed)
+            } else {
+                rawBlocks[rawBlocks.count - 1] += trimmed
+            }
+        }
+
+        var items: [String] = []
+        for block in rawBlocks {
+            var stripped = block
+            if let numberedPrefix {
+                stripped = numberedPrefix.stringByReplacingMatches(
+                    in: stripped,
+                    range: NSRange(stripped.startIndex..<stripped.endIndex, in: stripped),
+                    withTemplate: ""
+                )
+            }
+            stripped = cleanProse(stripped)
+            guard !stripped.isEmpty else { continue }
+
+            // Split long unnumbered narrative paragraphs (> 42 chars) on sentence boundaries ("。" / "！") so each instruction gets its own number
+            let isAlreadySingleInstruction = stripped.count <= 48 || block != stripped
+            if isAlreadySingleInstruction {
+                items.append(stripped)
+            } else {
+                let sentences = splitChineseSentences(stripped)
+                for sentence in sentences where !sentence.isEmpty {
+                    items.append(sentence)
+                }
+            }
+        }
+        return items
+    }
+
+    nonisolated private static func splitChineseSentences(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        for ch in text {
+            current.append(ch)
+            if ch == "。" || ch == "！" || ch == "!" {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { result.append(trimmed) }
+                current = ""
+            }
+        }
+        let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty { result.append(remainder) }
+        return result
+    }
+
+    nonisolated private static func cleanProse(_ text: String) -> String {
+        text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: " ,", with: "，")
+            .replacingOccurrences(of: " .", with: "。")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Header & Field Helpers
 
     nonisolated private static func normalizePunctuation(_ s: String) -> String {
         s.replacingOccurrences(of: "：", with: ":")
             .replacingOccurrences(of: "\u{3000}", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated private static func looksLikeSectionHeader(_ line: String) -> Bool {
+        let headers = ["主诉", "现病史", "既往史", "精神检查", "体格检查", "辅助检查", "临床诊断", "初步诊断", "门诊诊断", "诊断", "处理", "处置", "处方", "医嘱"]
+        return headers.contains { line.hasPrefix("\($0):") || line == $0 }
     }
 
     nonisolated private static func isBoilerplateLine(_ line: String) -> Bool {
@@ -615,37 +997,61 @@ enum MedicalRecordParser {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Extracts date (`YYYY-MM-DD`, `YYYY/M/D`, `YYYY.M.D`, `YYYY年M月D日`), time (`HH:mm`, `HH:mm:ss`, `HH时mm分`, even standalone or glued to date),
+    /// and optional trailing Chinese department name.
     nonisolated private static func extractDateTimeAndDepartment(from line: String) -> (date: Date?, time: String?, department: String?)? {
-        let pattern = "(20\\d{2})[-/年](\\d{1,2})[-/月](\\d{1,2})日?(?:\\s+(\\d{1,2}):(\\d{2})(?::\\d{2})?)?(?:\\s*([\\u4e00-\\u9fa5]{2,12}))?"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-        let matches = regex.matches(in: line, range: range)
-        guard !matches.isEmpty else { return nil }
-
         var foundDate: Date?
         var foundTime: String?
         var foundDepartment: String?
 
-        for match in matches {
-            func group(_ idx: Int) -> String? {
-                let r = match.range(at: idx)
-                guard r.location != NSNotFound, let sr = Range(r, in: line) else { return nil }
-                return String(line[sr])
+        // 1. Date + optional time (with or without space!) + optional trailing department
+        let datePattern = "(20\\d{2})\\s*[-/\\.年]\\s*(\\d{1,2})\\s*[-/\\.月]\\s*(\\d{1,2})日?(?:\\s*(\\d{1,2})\\s*[:时]\\s*(\\d{2})(?:\\s*[:分]\\s*\\d{2}秒?)?)?(?:\\s*([\\u4e00-\\u9fa5]{2,12}))?"
+        if let regex = try? NSRegularExpression(pattern: datePattern) {
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            for match in regex.matches(in: line, range: range) {
+                func group(_ idx: Int) -> String? {
+                    let r = match.range(at: idx)
+                    guard r.location != NSNotFound, let sr = Range(r, in: line) else { return nil }
+                    return String(line[sr])
+                }
+                if let yStr = group(1), let mStr = group(2), let dStr = group(3),
+                   let y = Int(yStr), let m = Int(mStr), let d = Int(dStr),
+                   (1...12).contains(m), (1...31).contains(d),
+                   let parsedDate = Calendar.current.date(from: DateComponents(year: y, month: m, day: d)) {
+                    foundDate = parsedDate
+                }
+                if let hStr = group(4), let minStr = group(5), let h = Int(hStr), let min = Int(minStr),
+                   (0...23).contains(h), (0...59).contains(min) {
+                    foundTime = String(format: "%02d:%02d", h, min)
+                }
+                if let trailing = group(6),
+                   !["星期", "周", "门诊记录", "记录", "日期", "时间", "是否"].contains(where: { trailing.hasPrefix($0) }) {
+                    foundDepartment = trailing
+                }
             }
+        }
 
-            if let yStr = group(1), let mStr = group(2), let dStr = group(3),
-               let y = Int(yStr), let m = Int(mStr), let d = Int(dStr),
-               let parsedDate = Calendar.current.date(from: DateComponents(year: y, month: m, day: d)) {
-                foundDate = parsedDate
-            }
-
-            if let hStr = group(4), let minStr = group(5), let h = Int(hStr), let min = Int(minStr),
-               (0...23).contains(h), (0...59).contains(min) {
-                foundTime = String(format: "%02d:%02d", h, min)
-            }
-
-            if let trailing = group(6), !["星期", "周", "门诊", "记录", "日期", "时间"].contains(where: { trailing.hasPrefix($0) }) {
-                foundDepartment = trailing
+        // 2. Standalone time fallback (e.g. "14:19:00" or "14:19 成瘾和疼痛" when date & time split into separate table cells!)
+        if foundTime == nil {
+            let timePattern = "(?:^|\\s)(\\d{1,2})\\s*[:时]\\s*(\\d{2})(?:\\s*[:分]\\s*\\d{2}秒?)?(?:\\s*([\\u4e00-\\u9fa5]{2,12}))?"
+            if let regex = try? NSRegularExpression(pattern: timePattern) {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let match = regex.firstMatch(in: line, range: range) {
+                    func group(_ idx: Int) -> String? {
+                        let r = match.range(at: idx)
+                        guard r.location != NSNotFound, let sr = Range(r, in: line) else { return nil }
+                        return String(line[sr])
+                    }
+                    if let hStr = group(1), let minStr = group(2), let h = Int(hStr), let min = Int(minStr),
+                       (0...23).contains(h), (0...59).contains(min) {
+                        foundTime = String(format: "%02d:%02d", h, min)
+                        if foundDepartment == nil,
+                           let trailing = group(3),
+                           !["星期", "周", "记录", "日期", "时间", "是否"].contains(where: { trailing.hasPrefix($0) }) {
+                            foundDepartment = trailing
+                        }
+                    }
+                }
             }
         }
 
@@ -653,10 +1059,31 @@ enum MedicalRecordParser {
         return (foundDate, foundTime, foundDepartment)
     }
 
-    nonisolated private static func isPureDateLine(_ line: String) -> Bool {
+    nonisolated private static func isPureDateOrTimeLine(_ line: String) -> Bool {
         let compact = line.replacingOccurrences(of: " ", with: "")
-        guard let regex = try? NSRegularExpression(pattern: "^20\\d{2}[-/年]\\d{1,2}[-/月]\\d{1,2}日?$") else { return false }
-        return regex.firstMatch(in: compact, range: NSRange(compact.startIndex..<compact.endIndex, in: compact)) != nil
+        let patterns = [
+            "^20\\d{2}[-/\\.年]\\d{1,2}[-/\\.月]\\d{1,2}日?$",
+            "^\\d{1,2}[:时]\\d{2}(?:[:分]\\d{2}秒?)?$"
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               regex.firstMatch(in: compact, range: NSRange(compact.startIndex..<compact.endIndex, in: compact)) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func isLikelyDepartmentName(_ line: String) -> Bool {
+        let trimmed = cleanInlineValue(line)
+        guard (2...12).contains(trimmed.count) else { return false }
+        guard trimmed.unicodeScalars.allSatisfy({ (0x4E00...0x9FFF).contains($0.value) }) else { return false }
+        if trimmed.hasSuffix("科") || trimmed.hasSuffix("门诊") || trimmed.hasSuffix("专科") || trimmed.hasSuffix("病区") {
+            let exclude = ["门诊记录", "门诊病历", "全科医学"]
+            return !exclude.contains(where: { trimmed.contains($0) })
+        }
+        let knownDepts = ["成瘾和疼痛", "临床心理", "心身医学", "儿少精神", "老年精神", "情感障碍", "睡眠障碍", "焦虑障碍"]
+        return knownDepts.contains { trimmed.contains($0) }
     }
 
     nonisolated private static func extractAfterLabel(_ line: String, labels: [String]) -> String? {
@@ -684,7 +1111,6 @@ enum MedicalRecordParser {
     }
 
     nonisolated private static func splitTrailingPhysicianFromSickLeaveLine(_ line: String) -> (prefixLine: String, physician: String)? {
-        // Live Text sometimes merges "病假单建议休息全天，病假叁天" and right-aligned physician "王钰萍" onto one line
         let pattern = "^(.*?(?:病假[一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾两\\d]+天|休息全天))\\s*([\\u4e00-\\u9fa5]{2,4})$"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(line.startIndex..<line.endIndex, in: line)
@@ -700,28 +1126,5 @@ enum MedicalRecordParser {
         lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined()
-    }
-
-    nonisolated private static func formatTreatmentLines(_ lines: [String]) -> String {
-        var paragraphs: [String] = []
-        let numberedRegex = try? NSRegularExpression(pattern: "^\\d+[\\.、)）]")
-        for raw in lines {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let startsNewBlock: Bool = {
-                if trimmed.hasPrefix("病假") || trimmed.hasPrefix("注:") || trimmed.hasPrefix("注：") { return true }
-                if let numberedRegex,
-                   numberedRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)) != nil {
-                    return true
-                }
-                return false
-            }()
-            if paragraphs.isEmpty || startsNewBlock {
-                paragraphs.append(trimmed)
-            } else {
-                paragraphs[paragraphs.count - 1] += trimmed
-            }
-        }
-        return paragraphs.joined(separator: "\n")
     }
 }
