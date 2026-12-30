@@ -172,7 +172,8 @@ enum MedicalRecordOCRService {
         }
 
         await onProgress?("正在匹配医学用语词库…")
-        var parsed = MedicalRecordParser.parse(rawText: combined, knownDrugs: lexicon)
+        let drugLexicon = customWords + MedicalTerminologyLexicon.drugs
+        var parsed = MedicalRecordParser.parse(rawText: combined, knownDrugs: drugLexicon)
         parsed.engineDescription = usedLiveText ? liveTextLabel : visionLabel
         parsed.matchedLexiconTerms = MedicalTerminologyLexicon.matchedTerms(in: combined, customDrugNames: customWords)
 
@@ -192,7 +193,7 @@ enum MedicalRecordOCRService {
                 }
             }
             if !visionPages.isEmpty {
-                let visionParsed = MedicalRecordParser.parse(rawText: visionPages.joined(separator: "\n"), knownDrugs: lexicon)
+                let visionParsed = MedicalRecordParser.parse(rawText: visionPages.joined(separator: "\n"), knownDrugs: drugLexicon)
                 if parsed.date == nil { parsed.date = visionParsed.date }
                 if parsed.time.isEmpty { parsed.time = visionParsed.time }
                 if parsed.department.isEmpty { parsed.department = visionParsed.department }
@@ -326,14 +327,8 @@ enum MedicalRecordOCRService {
         lanczos.setValue(ci, forKey: kCIInputImageKey)
         lanczos.setValue(scale, forKey: kCIInputScaleKey)
         lanczos.setValue(1.0, forKey: kCIInputAspectRatioKey)
-        guard var out = lanczos.outputImage else { return workingCG }
+        guard let out = lanczos.outputImage else { return workingCG }
 
-        if let unsharp = CIFilter(name: "CIUnsharpMask") {
-            unsharp.setValue(out, forKey: kCIInputImageKey)
-            unsharp.setValue(1.1, forKey: kCIInputRadiusKey)
-            unsharp.setValue(0.4, forKey: kCIInputIntensityKey)
-            if let sharpened = unsharp.outputImage { out = sharpened }
-        }
         let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
         return ciCtx.createCGImage(out, from: out.extent) ?? workingCG
     }
@@ -409,12 +404,20 @@ enum MedicalOCRTextNormalizer {
     nonisolated private static let glyphReplacements: [(String, String)] = [
         ("成癮", "成瘾"), ("上癮", "上瘾"), ("葯", "药"), ("藥", "药"),
         ("未査", "未查"), ("检査", "检查"), ("檢査", "检查"), ("檢查", "检查"),
-        ("門診", "门诊"), ("記錄", "记录"), ("診斷", "诊断"), ("處理", "处理"),
+        ("輔助检查", "辅助检查"), ("辅助检査", "辅助检查"),
+        ("門診", "门诊"), ("記錄", "记录"), ("診斷", "诊断"), ("珍断", "诊断"), ("處理", "处理"),
         ("醫囑", "医嘱"), ("處方", "处方"), ("醫師", "医师"), ("醫院", "医院"),
         ("劑量", "剂量"), ("驚厥", "惊厥"), ("癲癇", "癫痫"),
+        ("素往史", "既往史"), ("蕲物过敏史", "药物过敏史"), ("香认过敏史", "否认过敏史"),
+        ("注意奎项", "注意事项"), ("主意查项", "注意事项"), ("主意座项", "注意事项"), ("主意事项", "注意事项"),
+        ("健感宣教", "健康宣教"), ("不适辦诊", "不适随诊"), ("不适绣诊", "不适随诊"),
+        ("心情愉说", "心情愉悦"), ("肠鸣音无六进", "肠鸣音无亢进"), ("腹都平软", "腹部平软"),
+        ("疾理征未引出", "病理征未引出"), ("疾姐征未引出", "病理征未引出"),
+        ("卫生股务中心", "卫生服务中心"), ("两肺未闻及于湿罗音", "两肺未闻及干湿罗音"),
         ("氯硝西洋", "氯硝西泮"), ("劳拉西洋", "劳拉西泮"), ("地西洋", "地西泮"), ("奥沙西洋", "奥沙西泮"),
         ("有佐匹克隆", "右佐匹克隆"), ("瓶伏沙明", "氟伏沙明"), ("氣休沙明", "氟伏沙明"),
         ("喹晓平", "喹硫平"), ("隆硫平", "喹硫平"), ("隆碗平", "喹硫平"),
+        ("濟石酸唑吡坦片", "酒石酸唑吡坦片"),
         ("思话思", "思诺思"), ("赈甲酯", "哌甲酯"),
         ("幻觉安想", "幻觉妄想"), ("自知万部分", "自知力部分"), ("驱体不适", "躯体不适"),
         ("谵安", "谵妄"), ("晨颤", "震颤"), ("惠者", "患者"), ("建这", "建议"),
@@ -422,15 +425,18 @@ enum MedicalOCRTextNormalizer {
         ("心吧图", "心电图"), ("心心图", "心电图"), ("心屯图", "心电图"),
         ("过敏性哮瑞", "过敏性哮喘"), ("过敏性哮嘴", "过敏性哮喘"),
         ("病假参天", "病假叁天"), ("定期米院复诊", "定期来院复诊"),
-        ("定期米院复珍", "定期来院复诊")
+        ("定期米院复珍", "定期来院复诊"),
+        ("500m1/袋", "500ml/袋"), ("500 m1", "500 ml"), ("500 m］", "500 ml"),
+        ("mg od 口服", "mg qd 口服"), ("mg ad 口服", "mg qd 口服"),
+        ("肝功能組合", "肝功能组合"), ("尿素測定", "尿素测定"), ("血清尿酸測定", "血清尿酸测定")
     ]
 
     nonisolated static func normalize(_ raw: String, customDrugNames: [String] = []) -> String {
         var text = raw
-        // Collapse stray horizontal spaces inserted between adjacent Chinese characters by OCR (NEVER collapse newlines!)
-        if let cjkSpaceRegex = try? NSRegularExpression(pattern: "([\\u4e00-\\u9fa5])[ \\t\\u3000]+([\\u4e00-\\u9fa5])") {
+        // Fix common OCR 'P026-' / 'O026-' -> '2026-' on dates
+        if let yearRegex = try? NSRegularExpression(pattern: "(?m)^[PO]0(\\d{2}-\\d{2}-\\d{2})") {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = cjkSpaceRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1$2")
+            text = yearRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "20$1")
         }
         for (wrong, right) in glyphReplacements {
             if text.contains(wrong) {
@@ -620,16 +626,30 @@ enum MedicalRecordParser {
                 pendingField = .none
             }
 
-            // 1. Hospital name (e.g., "上海市精神卫生中心门诊记录单")
-            if result.hospital.isEmpty, idx <= bodyStartIndex, let hospital = extractHospital(from: line) {
-                result.hospital = hospital
-                if line.contains("记录单") || line.contains("门诊病历") || line.contains("病历单") || line.contains("处方笺") {
+            // 1. Hospital name (e.g., "上海市精神卫生中心门诊记录单" or left-column "上海市浦东新区南汇..." in 4-column record book)
+            if result.hospital.isEmpty, idx <= bodyStartIndex + 6 {
+                if let hospital = extractHospital(from: line) {
+                    result.hospital = hospital
+                    if line.contains("记录单") || line.contains("门诊病历") || line.contains("病历单") || line.contains("处方笺") || line == hospital {
+                        continue
+                    }
+                } else if line.hasPrefix("上海市") || line.hasPrefix("北京市") || line.hasPrefix("广州市") || line.hasPrefix("深圳市"),
+                          (line.contains("区") || line.contains("县") || line.contains("社区") || line.contains("卫生")),
+                          matchSectionHeader(line) == nil {
+                    // Left-column wrapped hospital prefix (e.g., "上海市浦东新区南汇新" + next line "城镇社区卫生服务中心")
+                    result.hospital = line
                     continue
                 }
+            } else if !result.hospital.isEmpty, idx <= bodyStartIndex + 8,
+                      !result.hospital.hasSuffix("院") && !result.hospital.hasSuffix("中心") && !result.hospital.hasSuffix("所"),
+                      (line.contains("社区") || line.contains("卫生") || line.contains("医院") || line.contains("中心")),
+                      matchSectionHeader(line) == nil {
+                result.hospital += line
+                continue
             }
 
             // 2. Explicit physician signature / doctor label (can appear in header OR at the very bottom!)
-            if let doc = extractAfterLabel(line, labels: physicianLabels, allowSpaceSeparator: true) {
+            if let doc = extractAfterLabel(line, labels: physicianLabels, allowSpaceSeparator: true, allowPeriodSeparator: true) {
                 let cleaned = cleanPhysicianName(doc)
                 if cleaned.isEmpty {
                     pendingField = .physician
@@ -658,7 +678,7 @@ enum MedicalRecordParser {
                     continue
                 }
             }
-            if idx < bodyStartIndex, let dt = extractDateTimeAndDepartment(from: line) {
+            if idx < bodyStartIndex + 3, let dt = extractDateTimeAndDepartment(from: line) {
                 if result.date == nil, let d = dt.date { result.date = d }
                 if result.time.isEmpty, let t = dt.time { result.time = t }
                 if result.department.isEmpty, let dept = dt.department { result.department = dept }
@@ -681,8 +701,8 @@ enum MedicalRecordParser {
                 continue
             }
 
-            // 5. Header-zone standalone department fallback
-            if idx < bodyStartIndex && result.department.isEmpty && !isMetadataNoiseLine(line) && isLikelyDepartmentName(line) {
+            // 5. Header/left-column standalone department fallback (e.g. "全科（申港）", "成瘾和疼痛", "心身医学科")
+            if idx <= bodyStartIndex + 6 && result.department.isEmpty && !isMetadataNoiseLine(line) && isLikelyDepartmentName(line) {
                 result.department = cleanInlineValue(line)
                 continue
             }
@@ -818,16 +838,24 @@ enum MedicalRecordParser {
         // Sort longest first so "药物过敏史" matches before "过敏史", "临床诊断" before "诊断", etc.
         let sortedLabels = Array(Set(allHeaderLabels)).sorted { $0.count > $1.count }
         let escaped = sortedLabels.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
-        // Match a header preceded by non-newline whitespace or sentence-ending punctuation (and followed by ":" / "：")
-        let pattern = "(?<=[^\\n])(?:[ \\t\\u3000]+|(?<=[。；;！!]))(\(escaped))(?=[:：])"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
-        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        return regex.stringByReplacingMatches(in: raw, range: range, withTemplate: "\n$1")
+        // Match a header preceded by non-newline whitespace or sentence-ending punctuation
+        let pattern = "(?<=[^\\n])(?:[ \\t\\u3000]+|(?<=[。；;！!]))(\(escaped))(?=(?:[（(][^）)\\n]{1,14}[）)])?[:：,，])"
+        var output = raw
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(in: output, range: range, withTemplate: "\n$1")
+        }
+        // Also split when left-column hospital text runs directly into "现病史:" / "主诉:" without a space
+        if let gluedRegex = try? NSRegularExpression(pattern: "(?<=[^\\n])(主诉|现病史)(?=[:：,，])") {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = gluedRegex.stringByReplacingMatches(in: output, range: range, withTemplate: "\n$1")
+        }
+        return output
     }
 
     nonisolated private static func matchSectionHeader(_ line: String) -> (section: ActiveSection, rest: String)? {
         for entry in sectionHeaderLabels {
-            if let rest = extractAfterLabel(line, labels: entry.labels, allowSpaceSeparator: true) {
+            if let rest = extractAfterLabel(line, labels: entry.labels, allowSpaceSeparator: true, allowCommaSeparator: true, allowParentheticalSuffix: true) {
                 return (entry.section, rest)
             }
         }
@@ -866,7 +894,18 @@ enum MedicalRecordParser {
 
     nonisolated private static func formatDiagnosis(_ lines: [String]) -> String {
         let items = lines
-            .flatMap { $0.components(separatedBy: CharacterSet(charactersIn: ";；\n")) }
+            .flatMap { line -> [String] in
+                let byPunct = line.components(separatedBy: CharacterSet(charactersIn: ";；\n"))
+                return byPunct.flatMap { part -> [String] in
+                    let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Also split space-separated short diagnoses like "失眠 鼻炎"
+                    let spaceParts = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                    if spaceParts.count >= 2 && spaceParts.allSatisfy({ $0.count >= 2 && $0.count <= 14 }) {
+                        return spaceParts
+                    }
+                    return [trimmed]
+                }
+            }
             .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，。;；"))) }
             .filter { !$0.isEmpty }
         var seen = Set<String>()
@@ -951,9 +990,9 @@ enum MedicalRecordParser {
             found.append((cleanName, detail))
         }
 
-        // 1. Explicit prescription lines (e.g. "布洛芬缓释胶囊 0.3g × 1盒 疼痛时口服" or "1. 右佐匹克隆片 3mg × 1盒")
+        // 1. Explicit prescription lines (e.g. "处方 氯化钠注射液 0.9%*500ml/袋 10袋 500 ml Bid 其他" or "(10mg) 酒石酸唑吡坦片 10mg*7片/盒 7片 10 mg qd 口服")
         let explicitRxRegex = try? NSRegularExpression(
-            pattern: "^(?:\\d+[\\.、)）]\\s*)?([\\u4e00-\\u9fa5]{2,14}(?:缓释胶囊|肠溶胶囊|缓释片|肠溶片|分散片|咀嚼片|口腔崩解片|口服液|注射液|喷雾剂|气雾剂|滴眼液|软膏|贴剂|胶囊|颗粒|滴剂|片))(.*)$"
+            pattern: "^(?:\\d+[\\.、)）]\\s*)?(?:(?:处方|西药|中成药|配药)[:：\\s]+)?(?:[（(][^）)\\n]{1,12}[）)]\\s*)?([\\u4e00-\\u9fa5]{2,14}(?:缓释胶囊|肠溶胶囊|缓释片|肠溶片|分散片|咀嚼片|口腔崩解片|口服液|注射液|喷雾剂|气雾剂|滴眼液|软膏|贴剂|胶囊|颗粒|滴剂|片))(.*)$"
         )
         for line in treatmentLines {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1089,12 +1128,23 @@ enum MedicalRecordParser {
             .trimmingCharacters(in: CharacterSet(charactersIn: "-_—一"))
         if compact.isEmpty { return true }
         let exactNoise: Set<String> = [
-            "粘贴处", "粘帖处", "日期", "记录", "录", "日期记录", "门诊记录单", "门诊病历", "自来"
+            "粘贴处", "粘帖处", "日期", "记录", "录", "日期记录", "门诊记录单", "门诊病历", "自来",
+            "医院名称", "就医记录", "就医記记录", "就医记求", "医师签章", "第"
         ]
         if exactNoise.contains(compact) { return true }
         if compact.contains("本页以下空白") || compact.contains("以下空白") || compact.contains("空自无效") || compact.contains("空白无效") { return true }
+        // Page number footers like "第4页共73页", "5页共73页"
+        if let pageRegex = try? NSRegularExpression(pattern: "^第?\\d+页(?:共\\d+页)?$"),
+           pageRegex.firstMatch(in: compact, range: NSRange(compact.startIndex..<compact.endIndex, in: compact)) != nil {
+            return true
+        }
+        // Stray non-medical background tokens (e.g. laptop keyboard keys like "command", "option")
+        let lowerCompact = compact.lowercased()
+        if ["command", "option", "shift", "control", "return", "delete", "fn"].contains(lowerCompact) {
+            return true
+        }
         if compact.lowercased().hasPrefix("no.") { return true }
-        if let regex = try? NSRegularExpression(pattern: "^[-a-fA-F0-9šŚśęîГ]{6,}$"),
+        if let regex = try? NSRegularExpression(pattern: "^(?=[a-fA-F0-9-šŚśęîГ]*[a-fA-FšŚśęîГ])[-a-fA-F0-9šŚśęîГ]{6,}$"),
            regex.firstMatch(in: compact, range: NSRange(compact.startIndex..<compact.endIndex, in: compact)) != nil,
            line.contains("-") {
             return true
@@ -1118,10 +1168,11 @@ enum MedicalRecordParser {
 
     nonisolated private static func stripLeadingMarginNoise(_ line: String) -> String {
         var text = line
+        // Note: UUID fragments MUST contain at least one hex letter [a-fA-F] so we NEVER strip YYYY-MM-DD dates!
         let patterns = [
             "^No\\.?\\s*\\S+\\s+",
             "^-[a-fA-F0-9šŚśę]{6,}\\s+",
-            "^[a-fA-F0-9]{2,}-[a-fA-F0-9-]{4,}\\s+",
+            "^(?=[a-fA-F0-9-]*[a-fA-F])[a-fA-F0-9]{2,}-[a-fA-F0-9-]{4,}\\s+",
             "^日\\s*期\\s+记\\s*录?\\s*"
         ]
         for pattern in patterns {
@@ -1212,26 +1263,56 @@ enum MedicalRecordParser {
 
     nonisolated private static func isLikelyDepartmentName(_ line: String) -> Bool {
         let trimmed = cleanInlineValue(line)
-        guard (2...12).contains(trimmed.count) else { return false }
-        guard trimmed.unicodeScalars.allSatisfy({ (0x4E00...0x9FFF).contains($0.value) }) else { return false }
-        if trimmed.hasSuffix("科") || trimmed.hasSuffix("门诊") || trimmed.hasSuffix("专科") || trimmed.hasSuffix("病区") {
-            let exclude = ["门诊记录", "门诊病历", "全科医学"]
-            return !exclude.contains(where: { trimmed.contains($0) })
+        // Strip optional parenthetical clinic branch suffix like "全科（申港）" -> "全科"
+        let base: String
+        if let parenRegex = try? NSRegularExpression(pattern: "[（(][^）)]{1,8}[）)]$"),
+           let match = parenRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+           let sr = Range(match.range, in: trimmed) {
+            base = String(trimmed[..<sr.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            base = trimmed
+        }
+        guard (2...12).contains(base.count) else { return false }
+        guard base.unicodeScalars.allSatisfy({ (0x4E00...0x9FFF).contains($0.value) }) else { return false }
+        if base.hasSuffix("科") || base.hasSuffix("门诊") || base.hasSuffix("专科") || base.hasSuffix("病区") {
+            let exclude = ["门诊记录", "门诊病历"]
+            return !exclude.contains(where: { base.contains($0) })
         }
         let knownDepts = ["成瘾和疼痛", "临床心理", "心身医学", "儿少精神", "老年精神", "情感障碍", "睡眠障碍", "焦虑障碍"]
-        return knownDepts.contains { trimmed.contains($0) }
+        return knownDepts.contains { base.contains($0) }
     }
 
-    nonisolated private static func extractAfterLabel(_ line: String, labels: [String], allowSpaceSeparator: Bool = false) -> String? {
+    nonisolated private static func extractAfterLabel(
+        _ line: String,
+        labels: [String],
+        allowSpaceSeparator: Bool = false,
+        allowCommaSeparator: Bool = false,
+        allowPeriodSeparator: Bool = false,
+        allowParentheticalSuffix: Bool = false
+    ) -> String? {
         for label in labels {
-            if line.hasPrefix("\(label):") {
-                return String(line.dropFirst(label.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix(label) else { continue }
+            var remainder = String(line.dropFirst(label.count))
+            if allowParentheticalSuffix,
+               let parenRegex = try? NSRegularExpression(pattern: "^[（(][^）)\\n]{1,16}[）)]"),
+               let match = parenRegex.firstMatch(in: remainder, range: NSRange(remainder.startIndex..<remainder.endIndex, in: remainder)),
+               let sr = Range(match.range, in: remainder) {
+                remainder = String(remainder[sr.upperBound...])
             }
-            if line == label {
+            if remainder.isEmpty {
                 return ""
             }
-            if allowSpaceSeparator, line.hasPrefix("\(label) ") {
-                return String(line.dropFirst(label.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if remainder.hasPrefix(":") {
+                return String(remainder.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if allowSpaceSeparator && remainder.hasPrefix(" ") {
+                return String(remainder.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if allowCommaSeparator && (remainder.hasPrefix("，") || remainder.hasPrefix(",")) {
+                return String(remainder.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if allowPeriodSeparator && (remainder.hasPrefix("。") || remainder.hasPrefix(".")) {
+                return String(remainder.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
         return nil
