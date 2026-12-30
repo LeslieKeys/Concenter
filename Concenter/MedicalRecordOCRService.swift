@@ -55,7 +55,8 @@ enum MedicalRecordOCRService {
     static func recognize(
         images: [UIImage],
         removeRedStamps: Bool = true,
-        customWords: [String] = []
+        customWords: [String] = [],
+        onProgress: (@MainActor (String) -> Void)? = nil
     ) async throws -> ParsedMedicalRecord {
         let lexicon = mergedVocabulary(customWords: customWords)
         var cgImages: [CGImage] = []
@@ -71,7 +72,8 @@ enum MedicalRecordOCRService {
             customWords: customWords,
             lexicon: lexicon,
             liveTextLabel: "iOS 原生实况文本（Live Text）",
-            visionLabel: "iOS Vision 离线引擎"
+            visionLabel: "iOS Vision 离线引擎",
+            onProgress: onProgress
         )
     }
 
@@ -96,7 +98,8 @@ enum MedicalRecordOCRService {
     static func recognize(
         images: [NSImage],
         removeRedStamps: Bool = true,
-        customWords: [String] = []
+        customWords: [String] = [],
+        onProgress: (@MainActor (String) -> Void)? = nil
     ) async throws -> ParsedMedicalRecord {
         let lexicon = mergedVocabulary(customWords: customWords)
         var cgImages: [CGImage] = []
@@ -113,7 +116,8 @@ enum MedicalRecordOCRService {
             customWords: customWords,
             lexicon: lexicon,
             liveTextLabel: "原生实况文本（Live Text）",
-            visionLabel: "Vision 离线引擎"
+            visionLabel: "Vision 离线引擎",
+            onProgress: onProgress
         )
     }
     #endif
@@ -124,13 +128,15 @@ enum MedicalRecordOCRService {
         customWords: [String],
         lexicon: [String],
         liveTextLabel: String,
-        visionLabel: String
+        visionLabel: String,
+        onProgress: (@MainActor (String) -> Void)? = nil
     ) async throws -> ParsedMedicalRecord {
         var pageTexts: [String] = []
         var preparedImages: [CGImage] = []
         var usedLiveText = false
 
-        for cgImage in cgImages {
+        for (index, cgImage) in cgImages.enumerated() {
+            await onProgress?(cgImages.count > 1 ? "正在识别第 \(index + 1) / \(cgImages.count) 页…" : "正在增强并识别文字…")
             let prepared = await Task.detached(priority: .userInitiated) {
                 enhanceDocumentImage(cgImage, removeRedStamps: removeRedStamps) ?? cgImage
             }.value
@@ -153,6 +159,7 @@ enum MedicalRecordOCRService {
         }
 
         var parsed = MedicalRecordParser.parse(rawText: combined, knownDrugs: lexicon)
+        await onProgress?("正在整理病历栏目…")
         parsed.engineDescription = usedLiveText ? liveTextLabel : visionLabel
 
         // Dual-engine header backfill: if Live Text missed any header metadata (date/time/department/hospital/physician)
