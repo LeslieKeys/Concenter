@@ -14,15 +14,20 @@ import AppKit
 // MARK: - Medical Records Main List View (就诊病历)
 
 struct CaseRecordsView: View {
+    private struct CaseEditorSheetItem: Identifiable {
+        let id = UUID()
+        let existingRecord: LocalCaseRecord?
+        let prefilled: ParsedMedicalRecord?
+    }
+
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \LocalCaseRecord.date, order: .reverse) private var records: [LocalCaseRecord]
 
     @State private var search = ""
     @State private var selectedDepartment: String? = nil
-    @State private var showingAdd = false
     @State private var showingOCR = false
-    @State private var ocrPrefilledRecord: ParsedMedicalRecord?
-    @State private var editingRecord: LocalCaseRecord?
+    @State private var pendingOCRRecord: ParsedMedicalRecord?
+    @State private var editorSheetItem: CaseEditorSheetItem?
     @State private var deletingRecord: LocalCaseRecord?
     @State private var showingImport = false
     @State private var templateURL: URL?
@@ -142,7 +147,7 @@ struct CaseRecordsView: View {
                                 .listRowSeparator(.hidden)
                                 .swipeActions(edge: .leading, allowsFullSwipe: false) {
                                     Button("编辑", systemImage: "pencil") {
-                                        editingRecord = record
+                                        editorSheetItem = CaseEditorSheetItem(existingRecord: record, prefilled: nil)
                                     }
                                     .tint(.teal)
                                 }
@@ -153,7 +158,7 @@ struct CaseRecordsView: View {
                                 }
                                 .contextMenu {
                                     Button("编辑病历", systemImage: "pencil") {
-                                        editingRecord = record
+                                        editorSheetItem = CaseEditorSheetItem(existingRecord: record, prefilled: nil)
                                     }
                                     if !record.prescriptions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         Button("复制处方与医嘱", systemImage: "doc.on.doc") {
@@ -197,8 +202,7 @@ struct CaseRecordsView: View {
                 .help("导入病历表格或下载模板")
 
                 Button {
-                    ocrPrefilledRecord = nil
-                    showingAdd = true
+                    editorSheetItem = CaseEditorSheetItem(existingRecord: nil, prefilled: nil)
                 } label: {
                     Label("新增病历", systemImage: "plus")
                 }
@@ -209,21 +213,17 @@ struct CaseRecordsView: View {
             if templateURL == nil { templateURL = XLSXTemplateGenerator.caseTemplateURL() }
         }
         .sheet(isPresented: $showingOCR, onDismiss: {
-            if ocrPrefilledRecord != nil {
-                showingAdd = true
+            if let parsed = pendingOCRRecord {
+                pendingOCRRecord = nil
+                editorSheetItem = CaseEditorSheetItem(existingRecord: nil, prefilled: parsed)
             }
         }) {
             MedicalRecordOCRSheet { parsed in
-                ocrPrefilledRecord = parsed
+                pendingOCRRecord = parsed
             }
         }
-        .sheet(isPresented: $showingAdd, onDismiss: {
-            ocrPrefilledRecord = nil
-        }) {
-            CaseEditorView(prefilled: ocrPrefilledRecord) { }
-        }
-        .sheet(item: $editingRecord) { record in
-            CaseEditorView(existingRecord: record) { }
+        .sheet(item: $editorSheetItem) { item in
+            CaseEditorView(existingRecord: item.existingRecord, prefilled: item.prefilled) { }
         }
         .confirmationDialog(
             "删除这条就诊病历？",
@@ -287,8 +287,7 @@ struct CaseRecordsView: View {
                 .concenterPrimaryButton()
 
                 Button {
-                    ocrPrefilledRecord = nil
-                    showingAdd = true
+                    editorSheetItem = CaseEditorSheetItem(existingRecord: nil, prefilled: nil)
                 } label: {
                     Label("手动记录一次就诊", systemImage: "plus.circle")
                         .font(.subheadline.weight(.medium))
@@ -351,8 +350,7 @@ struct CaseRecordsView: View {
                 .controlSize(.small)
 
                 Button {
-                    ocrPrefilledRecord = nil
-                    showingAdd = true
+                    editorSheetItem = CaseEditorSheetItem(existingRecord: nil, prefilled: nil)
                 } label: {
                     Label("记一笔", systemImage: "plus")
                         .font(.caption.weight(.semibold))
@@ -953,7 +951,7 @@ struct CaseEditorView: View {
                 } header: {
                     Text("处方与医嘱")
                 } footer: {
-                    Text("病历仅保存在当前设备，不会通过 WebDAV 同步或发送给 AI。")
+                    Text("病历仅保存在当前设备，不会通过 WebDAV 同步；仅在扫描页开启「DeepSeek 医学二次复核」时才会发送本次识别文本进行校对。")
                 }
 
                 if let error {
@@ -1094,9 +1092,11 @@ struct MedicalRecordOCRSheet: View {
 
     @AppStorage("concenter.ocr.removeRedStamps") private var removeRedStamps = true
     @AppStorage("concenter.ocr.autoLaunchScanner") private var autoLaunchScanner = true
+    @AppStorage("concenter.ocr.useDeepSeekRefine") private var useDeepSeekRefine = true
     @State private var didAutoLaunch = false
     @State private var progressText = "正在识别…"
     @State private var isRecognizing = false
+    @State private var isRefiningWithDeepSeek = false
     @State private var parsedResult: ParsedMedicalRecord?
     @State private var error: String?
 
@@ -1144,6 +1144,7 @@ struct MedicalRecordOCRSheet: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
+                        Toggle("DeepSeek 医学二次复核", isOn: $useDeepSeekRefine)
                         Toggle("智能去红章与低清增强", isOn: $removeRedStamps)
                         #if os(iOS)
                         Toggle("打开时自动启动扫描仪", isOn: $autoLaunchScanner)
@@ -1165,6 +1166,11 @@ struct MedicalRecordOCRSheet: View {
             .onChange(of: removeRedStamps) { _, _ in
                 if !images.isEmpty {
                     Task { await runOCR() }
+                }
+            }
+            .onChange(of: useDeepSeekRefine) { _, enabled in
+                if enabled, let current = parsedResult, !current.deepSeekRefined, !isRecognizing {
+                    Task { await runDeepSeekRefineOnly() }
                 }
             }
             #if os(iOS)
@@ -1482,6 +1488,40 @@ struct MedicalRecordOCRSheet: View {
                 }
             }
 
+            HStack(spacing: 8) {
+                if !parsed.matchedLexiconTerms.isEmpty {
+                    Label("医学词库匹配 \(parsed.matchedLexiconTerms.count) 项", systemImage: "book.closed.fill")
+                        .concenterTag(color: .teal)
+                }
+                if parsed.deepSeekRefined {
+                    Label("DeepSeek 已复核", systemImage: "sparkles")
+                        .concenterTag(color: .indigo)
+                }
+                Spacer()
+                if !parsed.deepSeekRefined {
+                    Button {
+                        Task { await runDeepSeekRefineOnly() }
+                    } label: {
+                        if isRefiningWithDeepSeek {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Label("DeepSeek 复核", systemImage: "sparkles")
+                                .font(.caption2.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(.indigo)
+                    .disabled(isRefiningWithDeepSeek)
+                }
+            }
+
+            if let note = parsed.deepSeekNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 6)], alignment: .leading, spacing: 6) {
                 ForEach(checks, id: \.title) { item in
                     Label(item.title, systemImage: item.ok ? "checkmark.circle.fill" : "exclamationmark.circle")
@@ -1647,16 +1687,46 @@ struct MedicalRecordOCRSheet: View {
         error = nil
         progressText = "正在准备识别…"
         defer { isRecognizing = false }
+        let apiKey = CredentialVault.load(account: "deepseek-api-key")
         do {
             let parsed = try await MedicalRecordOCRService.recognize(
                 images: images,
                 removeRedStamps: removeRedStamps,
                 customWords: customDrugWords,
+                useDeepSeekRefine: useDeepSeekRefine,
+                deepSeekAPIKey: apiKey,
                 onProgress: { text in progressText = text }
             )
             parsedResult = parsed
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    private func runDeepSeekRefineOnly() async {
+        guard let current = parsedResult, !current.rawText.isEmpty, !isRefiningWithDeepSeek else { return }
+        let apiKey = CredentialVault.load(account: "deepseek-api-key").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            var updated = current
+            updated.deepSeekNote = "未配置 DeepSeek API Key，请先在「我的 → 通知与同步」填写后即可一键复核。"
+            parsedResult = updated
+            return
+        }
+        isRefiningWithDeepSeek = true
+        defer { isRefiningWithDeepSeek = false }
+        do {
+            let refined = try await DeepSeekService.refineMedicalRecord(
+                rawOCRText: current.rawText,
+                preliminary: current,
+                matchedTerms: current.matchedLexiconTerms,
+                knownDrugs: customDrugWords + MedicalTerminologyLexicon.drugs,
+                apiKey: apiKey
+            )
+            parsedResult = refined
+        } catch {
+            var updated = current
+            updated.deepSeekNote = "DeepSeek 复核失败：\(error.localizedDescription)"
+            parsedResult = updated
         }
     }
 }

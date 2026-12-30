@@ -21,6 +21,9 @@ struct ParsedMedicalRecord: Equatable, Sendable {
     var prescriptions: String = ""
     var rawText: String = ""
     var engineDescription: String = ""
+    var matchedLexiconTerms: [String] = []
+    var deepSeekRefined: Bool = false
+    var deepSeekNote: String? = nil
 }
 
 enum MedicalRecordOCRError: LocalizedError {
@@ -56,6 +59,8 @@ enum MedicalRecordOCRService {
         images: [UIImage],
         removeRedStamps: Bool = true,
         customWords: [String] = [],
+        useDeepSeekRefine: Bool = false,
+        deepSeekAPIKey: String? = nil,
         onProgress: (@MainActor (String) -> Void)? = nil
     ) async throws -> ParsedMedicalRecord {
         let lexicon = mergedVocabulary(customWords: customWords)
@@ -71,8 +76,10 @@ enum MedicalRecordOCRService {
             removeRedStamps: removeRedStamps,
             customWords: customWords,
             lexicon: lexicon,
-            liveTextLabel: "iOS 原生实况文本（Live Text）",
-            visionLabel: "iOS Vision 离线引擎",
+            useDeepSeekRefine: useDeepSeekRefine,
+            deepSeekAPIKey: deepSeekAPIKey,
+            liveTextLabel: "iOS 原生实况文本 + 词库",
+            visionLabel: "iOS Vision + 词库",
             onProgress: onProgress
         )
     }
@@ -99,6 +106,8 @@ enum MedicalRecordOCRService {
         images: [NSImage],
         removeRedStamps: Bool = true,
         customWords: [String] = [],
+        useDeepSeekRefine: Bool = false,
+        deepSeekAPIKey: String? = nil,
         onProgress: (@MainActor (String) -> Void)? = nil
     ) async throws -> ParsedMedicalRecord {
         let lexicon = mergedVocabulary(customWords: customWords)
@@ -115,8 +124,10 @@ enum MedicalRecordOCRService {
             removeRedStamps: removeRedStamps,
             customWords: customWords,
             lexicon: lexicon,
-            liveTextLabel: "原生实况文本（Live Text）",
-            visionLabel: "Vision 离线引擎",
+            useDeepSeekRefine: useDeepSeekRefine,
+            deepSeekAPIKey: deepSeekAPIKey,
+            liveTextLabel: "原生实况文本 + 词库",
+            visionLabel: "Vision + 词库",
             onProgress: onProgress
         )
     }
@@ -127,6 +138,8 @@ enum MedicalRecordOCRService {
         removeRedStamps: Bool,
         customWords: [String],
         lexicon: [String],
+        useDeepSeekRefine: Bool,
+        deepSeekAPIKey: String?,
         liveTextLabel: String,
         visionLabel: String,
         onProgress: (@MainActor (String) -> Void)? = nil
@@ -158,9 +171,10 @@ enum MedicalRecordOCRService {
             throw MedicalRecordOCRError.noTextDetected
         }
 
+        await onProgress?("正在匹配医学用语词库…")
         var parsed = MedicalRecordParser.parse(rawText: combined, knownDrugs: lexicon)
-        await onProgress?("正在整理病历栏目…")
         parsed.engineDescription = usedLiveText ? liveTextLabel : visionLabel
+        parsed.matchedLexiconTerms = MedicalTerminologyLexicon.matchedTerms(in: combined, customDrugNames: customWords)
 
         // Dual-engine header backfill: if Live Text missed any header metadata (date/time/department/hospital/physician)
         // due to table-column splitting, run a targeted Vision row-reconstructed pass to backfill missing fields.
@@ -190,19 +204,34 @@ enum MedicalRecordOCRService {
             }
         }
 
+        // Optional second-pass DeepSeek clinical proofreading & verification
+        if useDeepSeekRefine {
+            let key = (deepSeekAPIKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty {
+                parsed.deepSeekNote = "未配置 DeepSeek API Key（可在「我的 → 通知与同步」填写），当前已使用本机实况文本与医学词库结果。"
+            } else {
+                await onProgress?("正在由 DeepSeek 医学复核…")
+                do {
+                    let refined = try await DeepSeekService.refineMedicalRecord(
+                        rawOCRText: combined,
+                        preliminary: parsed,
+                        matchedTerms: parsed.matchedLexiconTerms,
+                        knownDrugs: customWords + MedicalTerminologyLexicon.drugs,
+                        apiKey: key
+                    )
+                    parsed = refined
+                    parsed.deepSeekNote = nil
+                } catch {
+                    parsed.deepSeekNote = "DeepSeek 复核暂不可用（\(error.localizedDescription)），已保留本机实况文本与词库识别结果。"
+                }
+            }
+        }
+
         return parsed
     }
 
     nonisolated private static func mergedVocabulary(customWords: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for word in customWords + builtinClinicalVocabulary {
-            let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.count >= 2, seen.insert(trimmed).inserted {
-                result.append(trimmed)
-            }
-        }
-        return result
+        MedicalTerminologyLexicon.allTerms(including: customWords)
     }
 
     nonisolated private static func recognizePreparedPage(
@@ -408,12 +437,11 @@ enum MedicalOCRTextNormalizer {
                 text = text.replacingOccurrences(of: wrong, with: right)
             }
         }
-        // Restore 1-character OCR typos for multi-character drug names (>= 4 chars) in the user's local library
-        let candidateDrugs = customDrugNames
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // Restore 1-character OCR typos against the full clinical terminology lexicon + user's local drug library
+        let lexiconCandidates = MedicalTerminologyLexicon.allTerms(including: customDrugNames)
             .filter { $0.count >= 4 && $0.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) } }
-        if !candidateDrugs.isEmpty {
-            text = restoreNearMatchDrugNames(in: text, drugNames: candidateDrugs)
+        if !lexiconCandidates.isEmpty {
+            text = restoreNearMatchDrugNames(in: text, drugNames: lexiconCandidates)
         }
         return text
     }
