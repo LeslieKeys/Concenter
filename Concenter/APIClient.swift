@@ -651,47 +651,11 @@ struct DeepSeekService {
 
     // MARK: - DeepSeek Second-Pass Medical Record Proofreading & Structuring
 
-    struct RefinedMedicalRecordPayload: Decodable {
-        var date: String?
-        var time: String?
-        var hospital: String?
-        var department: String?
-        var physician: String?
-        var chiefComplaint: String?
-        var presentHistory: String?
-        var pastHistory: String?
-        var drugAllergy: String?
-        var mentalExam: String?
-        var physicalExam: String?
-        var auxiliaryExam: String?
-        var diagnosis: [String]?
-        var medications: [MedicationEntry]?
-        var orders: [String]?
-        var labTests: [String]?
-        var precautions: [String]?
-
-        struct MedicationEntry: Decodable {
-            var name: String
-            var detail: String?
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case date, time, hospital, department, physician, diagnosis, medications, orders, precautions
-            case chiefComplaint = "chief_complaint"
-            case presentHistory = "present_history"
-            case pastHistory = "past_history"
-            case drugAllergy = "drug_allergy"
-            case mentalExam = "mental_exam"
-            case physicalExam = "physical_exam"
-            case auxiliaryExam = "auxiliary_exam"
-            case labTests = "lab_tests"
-        }
-    }
-
-    /// Uses DeepSeek (`json_object` mode) to proofread OCR typos against Chinese medical terminology
-    /// and re-verify all 11 standard outpatient record fields without fabricating unmentioned facts.
+    /// Uses DeepSeek (`json_object` mode) with fault-tolerant dynamic JSON parsing to proofread OCR typos
+    /// against Chinese medical terminology and re-verify all 11 standard outpatient record fields.
     static func refineMedicalRecord(
         rawOCRText: String,
+        secondaryOCRText: String? = nil,
         preliminary: ParsedMedicalRecord,
         matchedTerms: [String],
         knownDrugs: [String],
@@ -701,35 +665,43 @@ struct DeepSeekService {
         guard !trimmedRaw.isEmpty else { return preliminary }
 
         let systemPrompt = """
-        你是一个严谨的中文临床病历 OCR 校对与结构化引擎。你的唯一输出是一个严格合法的 JSON 对象，禁止输出 Markdown 代码块或任何额外解释文字。
+        你是一个严谨的中文临床病历 OCR 校对与结构化引擎。你的唯一输出是一个严格合法的 JSON 对象，禁止输出 Markdown 代码块、思考过程或任何额外文字。
 
         核心原则：
         1. 忠实于 OCR 原文，严禁编造原文中不存在的日期、药名、剂量或检查结果。
-        2. 结合医学用语词库与上下文，谨慎修正明显的 OCR 识别错别字（尤其是红章遮挡处或形近字，如“安想→妄想”、“自知万→自知力”、“心吧图→心电图”、“有佐匹克隆→右佐匹克隆”、“氯硝西洋→氯硝西泮”等）。
-        3. 精准提取以下 11 项标准栏目及表头信息；原文未出现的栏目留空字符串或空数组：
+        2. 结合医学用语词库与上下文，修正明显的 OCR 识别错别字（尤其是红章遮挡、塑封反光、网格线压字造成的形近字，例如“南汇粉城镇→南汇新城镇”、“卫生照务中心→卫生服务中心”、“过敏性弹炎→过敏性鼻炎”、“失眠牌炎→失眠、鼻炎”、“肌酥獨定（酸法）→肌酐测定（酶法）”、“尿囊測定→尿素测定”、“不适辦诊→不适随诊”、“心情愉说→心情愉悦”、“安想→妄想”、“自知万→自知力”等）。
+        3. 若同时提供了两份引擎的 OCR 原文，请交叉比对取更准确完整的词句。
+        4. 精准提取以下 11 项标准栏目及表头信息；原文未出现的栏目留空字符串 "" 或空数组 []：
            - "date": "YYYY-MM-DD" 或 ""
            - "time": "HH:mm"（24小时制）或 ""
-           - "hospital": 医院名称
-           - "department": 科室名称
+           - "hospital": 医院完整名称
+           - "department": 科室名称（可保留院区括号，如“全科（申港）”）
            - "physician": 结尾医师签名或接诊医师姓名（仅姓名，不含日期）
            - "chief_complaint": 主诉内容
            - "present_history": 现病史内容
            - "past_history": 既往史内容
-           - "drug_allergy": 药物过敏史内容（若写“无/否认”请如实保留）
+           - "drug_allergy": 药物过敏史内容（若写“无/否认过敏史”请如实保留）
            - "mental_exam": 精神检查内容
            - "physical_exam": 体格检查内容
            - "auxiliary_exam": 辅助检查内容
            - "diagnosis": 字符串数组，每项一条临床诊断
-           - "medications": 对象数组，每种药品单独一项：{"name": "药品标准名", "detail": "剂量/频次/盒数，无则空字符串"}
-           - "orders": 字符串数组，处理意见与医嘱，每条一句简洁清晰
-           - "lab_tests": 字符串数组，检验/化验项目，每项一条
-           - "precautions": 字符串数组，注意事项/健康指导/随访建议，每项一条
+           - "medications": 对象数组，每种药品单独一项：{"name": "药品标准名", "detail": "规格/数量/剂量/频次/用法"}
+           - "orders": 字符串数组，处理意见与医嘱，每条一句
+           - "lab_tests": 字符串数组，检验/化验项目，每项一条（如“肝功能组合”、“肌酐测定（酶法）”）
+           - "precautions": 字符串数组，注意事项与健康宣教，每项一条
         """
 
         let termHint = matchedTerms.prefix(40).joined(separator: "、")
         let drugHint = knownDrugs.prefix(40).joined(separator: "、")
+        let secondarySection: String
+        if let sec = secondaryOCRText?.trimmingCharacters(in: .whitespacesAndNewlines), !sec.isEmpty {
+            secondarySection = "\n\n【辅助 Vision 引擎 OCR 交叉参考】\n\(String(sec.prefix(2600)))"
+        } else {
+            secondarySection = ""
+        }
+
         let userPrompt = """
-        请对以下门诊病历 OCR 原始识别文本进行医学用语校对，并按指定 JSON 结构返回结果。
+        请对以下门诊病历 OCR 识别文本进行医学用语校对，并严格按 JSON 对象返回结构化结果。
 
         【本机已匹配医学词库参考】
         \(termHint.isEmpty ? "无" : termHint)
@@ -737,8 +709,8 @@ struct DeepSeekService {
         【本机药品库参考】
         \(drugHint.isEmpty ? "无" : drugHint)
 
-        【OCR 原始全文】
-        \(String(trimmedRaw.prefix(5500)))
+        【主引擎（实况文本）OCR 全文】
+        \(String(trimmedRaw.prefix(3400)))\(secondarySection)
         """
 
         let rawResponse = try await request(
@@ -747,70 +719,198 @@ struct DeepSeekService {
             systemPrompt: systemPrompt,
             jsonMode: true,
             temperature: 0.1,
-            maxTokens: 2200
+            maxTokens: 2500
         )
 
-        let candidates = extractJSONCandidates(from: rawResponse)
-        var decoded: RefinedMedicalRecordPayload?
-        for candidate in candidates {
-            if let data = candidate.data(using: .utf8),
-               let obj = try? JSONDecoder().decode(RefinedMedicalRecordPayload.self, from: data) {
-                decoded = obj
-                break
-            }
-            let repaired = repairCommonJSONIssues(candidate)
-            if let data = repaired.data(using: .utf8),
-               let obj = try? JSONDecoder().decode(RefinedMedicalRecordPayload.self, from: data) {
-                decoded = obj
-                break
-            }
-        }
-        guard let payload = decoded else {
-            throw APIError.server("DeepSeek 复核返回的 JSON 无法解析")
-        }
-
-        return mergeRefinedPayload(payload, onto: preliminary)
+        return try parseRefinedMedicalRecordResponse(rawResponse, onto: preliminary)
     }
 
-    private static func mergeRefinedPayload(
-        _ payload: RefinedMedicalRecordPayload,
+    /// Fault-tolerant dynamic JSON parser for DeepSeek medical record refinement.
+    /// Tolerates markdown fences, `<think>` tags, string-vs-array variations, snake_case/camelCase keys,
+    /// wrapper objects (`{"data": {...}}`), and plain-string medication arrays.
+    static func parseRefinedMedicalRecordResponse(
+        _ rawResponse: String,
+        onto base: ParsedMedicalRecord
+    ) throws -> ParsedMedicalRecord {
+        var stripped = rawResponse
+        // Strip <think>...</think> reasoning blocks if present
+        if let thinkRegex = try? NSRegularExpression(pattern: "<think>[\\s\\S]*?</think>", options: [.caseInsensitive]) {
+            let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+            stripped = thinkRegex.stringByReplacingMatches(in: stripped, range: range, withTemplate: "")
+        }
+
+        let candidates = extractJSONCandidates(from: stripped)
+        var parsedDict: [String: Any]?
+
+        for candidate in candidates {
+            for attempt in [candidate, repairCommonJSONIssues(candidate), balanceTruncatedJSON(repairCommonJSONIssues(candidate))] {
+                guard let data = attempt.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any] else {
+                    continue
+                }
+                parsedDict = unwrapMedicalRecordDict(obj)
+                break
+            }
+            if parsedDict != nil { break }
+        }
+
+        guard let dict = parsedDict else {
+            let snippet = stripped.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)
+            throw APIError.server("DeepSeek 复核返回的 JSON 无法解析（返回片段：\(snippet)）")
+        }
+
+        return mergeRefinedDictionary(dict, onto: base)
+    }
+
+    private static func unwrapMedicalRecordDict(_ obj: [String: Any]) -> [String: Any] {
+        for wrapperKey in ["record", "data", "result", "medical_record", "病历"] {
+            if let nested = obj[wrapperKey] as? [String: Any] {
+                return nested
+            }
+        }
+        return obj
+    }
+
+    /// Attempts to close truncated trailing brackets/braces if a response was clipped near max_tokens.
+    private static func balanceTruncatedJSON(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasPrefix("{") else { return s }
+        var inString = false
+        var escaped = false
+        var stack: [Character] = []
+        for ch in s {
+            if escaped { escaped = false; continue }
+            if ch == "\\" && inString { escaped = true; continue }
+            if ch == "\"" { inString.toggle(); continue }
+            guard !inString else { continue }
+            if ch == "{" { stack.append("}") }
+            else if ch == "[" { stack.append("]") }
+            else if (ch == "}" || ch == "]"), stack.last == ch { stack.removeLast() }
+        }
+        if inString { s.append("\"") }
+        // Strip dangling trailing comma or colon before closing
+        s = s.replacingOccurrences(of: "[,:\\s]+$", with: "", options: .regularExpression)
+        for closing in stack.reversed() {
+            s.append(closing)
+        }
+        return s
+    }
+
+    private static func mergeRefinedDictionary(
+        _ dict: [String: Any],
         onto base: ParsedMedicalRecord
     ) -> ParsedMedicalRecord {
-        func clean(_ s: String?) -> String {
-            (s ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        func value(for keys: [String]) -> Any? {
+            for k in keys {
+                if let v = dict[k], !(v is NSNull) { return v }
+            }
+            return nil
         }
-        func cleanList(_ items: [String]?) -> [String] {
-            (items ?? [])
-                .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: " ;；"))) }
-                .filter { !$0.isEmpty }
+
+        func stringValue(for keys: [String]) -> String {
+            guard let v = value(for: keys) else { return "" }
+            if let s = v as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let n = v as? NSNumber { return n.stringValue }
+            if let arr = v as? [Any] {
+                return arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+            }
+            return ""
+        }
+
+        func stringList(for keys: [String]) -> [String] {
+            guard let v = value(for: keys) else { return [] }
+            if let arr = v as? [Any] {
+                return arr.compactMap { item -> String? in
+                    if let s = item as? String {
+                        let t = s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: " ;；")))
+                        return t.isEmpty ? nil : t
+                    }
+                    if let d = item as? [String: Any] {
+                        for subKey in ["text", "content", "item", "name", "value"] {
+                            if let s = d[subKey] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        }
+                    }
+                    return nil
+                }
+            }
+            if let s = v as? String {
+                return s
+                    .components(separatedBy: CharacterSet(charactersIn: "\n;；"))
+                    .map { $0.replacingOccurrences(of: "^\\d+[\\.、)）]\\s*", with: "", options: .regularExpression) }
+                    .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: " ;；"))) }
+                    .filter { !$0.isEmpty }
+            }
+            return []
+        }
+
+        func medicationList() -> [String] {
+            guard let v = value(for: ["medications", "drugs", "prescriptions", "rx", "处方"]) else { return [] }
+            if let arr = v as? [Any] {
+                return arr.compactMap { item -> String? in
+                    if let s = item as? String {
+                        let t = s.replacingOccurrences(of: "^\\d+[\\.、)）]\\s*", with: "", options: .regularExpression)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        return t.isEmpty ? nil : t
+                    }
+                    if let d = item as? [String: Any] {
+                        let name = (d["name"] as? String ?? d["drug"] as? String ?? d["drug_name"] as? String ?? d["药名"] as? String ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty else { return nil }
+                        let detailParts = ["detail", "dosage", "spec", "specification", "usage", "frequency", "用法", "剂量"]
+                            .compactMap { key -> String? in
+                                if let s = d[key] as? String {
+                                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    return t.isEmpty ? nil : t
+                                }
+                                return nil
+                            }
+                        let detail = detailParts.joined(separator: " ")
+                        return detail.isEmpty ? name : "\(name) — \(detail)"
+                    }
+                    return nil
+                }
+            }
+            if let s = v as? String {
+                return s.components(separatedBy: "\n")
+                    .map { $0.replacingOccurrences(of: "^\\d+[\\.、)）]\\s*", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+            return []
         }
 
         var merged = base
 
-        let dateStr = clean(payload.date)
+        let dateStr = stringValue(for: ["date", "visit_date", "visitDate", "就诊日期"])
         if !dateStr.isEmpty, let parsedDate = LocalSchedule.localDate(dateStr) {
             merged.date = parsedDate
         }
-        let timeStr = clean(payload.time)
-        if !timeStr.isEmpty, timeStr.range(of: "^\\d{1,2}:\\d{2}$", options: .regularExpression) != nil {
+        let timeStr = stringValue(for: ["time", "visit_time", "visitTime", "就诊时间"])
+        if !timeStr.isEmpty {
             let parts = timeStr.split(separator: ":").compactMap { Int($0) }
-            if parts.count == 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) {
+            if parts.count >= 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) {
                 merged.time = String(format: "%02d:%02d", parts[0], parts[1])
             }
         }
-        if !clean(payload.hospital).isEmpty { merged.hospital = clean(payload.hospital) }
-        if !clean(payload.department).isEmpty { merged.department = clean(payload.department) }
-        if !clean(payload.physician).isEmpty { merged.physician = clean(payload.physician) }
+        let hospital = stringValue(for: ["hospital", "医院"])
+        if !hospital.isEmpty { merged.hospital = hospital }
+        let department = stringValue(for: ["department", "dept", "科室"])
+        if !department.isEmpty { merged.department = department }
+        let physician = stringValue(for: ["physician", "doctor", "doctor_signature", "doctorSignature", "signature", "医师", "医师签名"])
+        if !physician.isEmpty { merged.physician = physician }
 
         // Rebuild formatted clinical summary blocks
         let summarySpecs: [(String, String)] = [
-            ("【主诉】", clean(payload.chiefComplaint)),
-            ("【现病史】", clean(payload.presentHistory)),
-            ("【既往史】", clean(payload.pastHistory)),
-            ("【药物过敏史】", clean(payload.drugAllergy)),
-            ("【精神检查】", clean(payload.mentalExam)),
-            ("【体格检查】", clean(payload.physicalExam)),
-            ("【辅助检查】", clean(payload.auxiliaryExam))
+            ("【主诉】", stringValue(for: ["chief_complaint", "chiefComplaint", "主诉"])),
+            ("【现病史】", stringValue(for: ["present_history", "presentHistory", "present_illness", "presentIllness", "现病史"])),
+            ("【既往史】", stringValue(for: ["past_history", "pastHistory", "既往史"])),
+            ("【药物过敏史】", stringValue(for: ["drug_allergy", "drugAllergy", "allergy_history", "allergyHistory", "allergy", "药物过敏史"])),
+            ("【精神检查】", stringValue(for: ["mental_exam", "mentalExam", "精神检查"])),
+            ("【体格检查】", stringValue(for: ["physical_exam", "physicalExam", "体格检查"])),
+            ("【辅助检查】", stringValue(for: ["auxiliary_exam", "auxiliaryExam", "辅助检查"]))
         ]
         let summaryBlocks = summarySpecs
             .filter { !$0.1.isEmpty }
@@ -820,7 +920,7 @@ struct DeepSeekService {
         }
 
         // Rebuild diagnosis
-        let diagItems = cleanList(payload.diagnosis)
+        let diagItems = stringList(for: ["diagnosis", "diagnoses", "诊断"])
         if !diagItems.isEmpty {
             merged.diagnosis = diagItems.count == 1
                 ? diagItems[0]
@@ -829,24 +929,19 @@ struct DeepSeekService {
 
         // Rebuild numbered medications (one drug per row) + orders + labs + precautions
         var rxSections: [String] = []
-        let meds = (payload.medications ?? []).compactMap { entry -> String? in
-            let name = clean(entry.name)
-            guard !name.isEmpty else { return nil }
-            let detail = clean(entry.detail)
-            return detail.isEmpty ? name : "\(name) — \(detail)"
-        }
+        let meds = medicationList()
         if !meds.isEmpty {
             rxSections.append("【处方 / 涉及药品】\n" + meds.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
         }
-        let orders = cleanList(payload.orders)
+        let orders = stringList(for: ["orders", "treatment", "treatment_orders", "处理", "医嘱"])
         if !orders.isEmpty {
             rxSections.append("【处理 / 医嘱】\n" + orders.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
         }
-        let labs = cleanList(payload.labTests)
+        let labs = stringList(for: ["lab_tests", "labTests", "labs", "检验"])
         if !labs.isEmpty {
             rxSections.append("【检验】\n" + labs.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
         }
-        let precautions = cleanList(payload.precautions)
+        let precautions = stringList(for: ["precautions", "notes", "health_education", "注意事项", "健康宣教"])
         if !precautions.isEmpty {
             rxSections.append("【注意事项】\n" + precautions.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
         }

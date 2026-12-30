@@ -177,14 +177,14 @@ enum MedicalRecordOCRService {
         parsed.engineDescription = usedLiveText ? liveTextLabel : visionLabel
         parsed.matchedLexiconTerms = MedicalTerminologyLexicon.matchedTerms(in: combined, customDrugNames: customWords)
 
-        // Dual-engine header backfill: if Live Text missed any header metadata (date/time/department/hospital/physician)
-        // due to table-column splitting, run a targeted Vision row-reconstructed pass to backfill missing fields.
+        // Dual-engine Vision pass (with medical customWords) for header backfill & DeepSeek cross-verification
         let missingHeaderFields = parsed.date == nil
             || parsed.time.isEmpty
             || parsed.department.isEmpty
             || parsed.hospital.isEmpty
             || parsed.physician.isEmpty
-        if usedLiveText && missingHeaderFields {
+        var visionCombined: String? = nil
+        if usedLiveText && (missingHeaderFields || (useDeepSeekRefine && !(deepSeekAPIKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)) {
             var visionPages: [String] = []
             for prepared in preparedImages {
                 if let vText = try? await performVisionOCR(cgImage: prepared, orientation: .up, customWords: lexicon) {
@@ -193,7 +193,9 @@ enum MedicalRecordOCRService {
                 }
             }
             if !visionPages.isEmpty {
-                let visionParsed = MedicalRecordParser.parse(rawText: visionPages.joined(separator: "\n"), knownDrugs: drugLexicon)
+                let joinedVision = visionPages.joined(separator: "\n")
+                visionCombined = joinedVision
+                let visionParsed = MedicalRecordParser.parse(rawText: joinedVision, knownDrugs: drugLexicon)
                 if parsed.date == nil { parsed.date = visionParsed.date }
                 if parsed.time.isEmpty { parsed.time = visionParsed.time }
                 if parsed.department.isEmpty { parsed.department = visionParsed.department }
@@ -205,7 +207,7 @@ enum MedicalRecordOCRService {
             }
         }
 
-        // Optional second-pass DeepSeek clinical proofreading & verification
+        // Optional second-pass DeepSeek clinical proofreading & verification (dual-source OCR cross-check)
         if useDeepSeekRefine {
             let key = (deepSeekAPIKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if key.isEmpty {
@@ -215,6 +217,7 @@ enum MedicalRecordOCRService {
                 do {
                     let refined = try await DeepSeekService.refineMedicalRecord(
                         rawOCRText: combined,
+                        secondaryOCRText: visionCombined,
                         preliminary: parsed,
                         matchedTerms: parsed.matchedLexiconTerms,
                         knownDrugs: customWords + MedicalTerminologyLexicon.drugs,
@@ -318,19 +321,18 @@ enum MedicalRecordOCRService {
             }
         }
 
+        var ci = CIImage(cgImage: workingCG)
         let maxDim = max(width, height)
         let scale = maxDim < 2200 ? min(2.2, 2600.0 / Double(max(1, maxDim))) : 1.0
-        guard scale > 1.05 else { return workingCG }
-
-        let ci = CIImage(cgImage: workingCG)
-        guard let lanczos = CIFilter(name: "CILanczosScaleTransform") else { return workingCG }
-        lanczos.setValue(ci, forKey: kCIInputImageKey)
-        lanczos.setValue(scale, forKey: kCIInputScaleKey)
-        lanczos.setValue(1.0, forKey: kCIInputAspectRatioKey)
-        guard let out = lanczos.outputImage else { return workingCG }
+        if scale > 1.05, let lanczos = CIFilter(name: "CILanczosScaleTransform") {
+            lanczos.setValue(ci, forKey: kCIInputImageKey)
+            lanczos.setValue(scale, forKey: kCIInputScaleKey)
+            lanczos.setValue(1.0, forKey: kCIInputAspectRatioKey)
+            if let upscaled = lanczos.outputImage { ci = upscaled }
+        }
 
         let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
-        return ciCtx.createCGImage(out, from: out.extent) ?? workingCG
+        return ciCtx.createCGImage(ci, from: ci.extent) ?? workingCG
     }
 
     nonisolated private static func performVisionOCR(
@@ -405,15 +407,17 @@ enum MedicalOCRTextNormalizer {
         ("成癮", "成瘾"), ("上癮", "上瘾"), ("葯", "药"), ("藥", "药"),
         ("未査", "未查"), ("检査", "检查"), ("檢査", "检查"), ("檢查", "检查"),
         ("輔助检查", "辅助检查"), ("辅助检査", "辅助检查"),
-        ("門診", "门诊"), ("記錄", "记录"), ("診斷", "诊断"), ("珍断", "诊断"), ("處理", "处理"),
+        ("門診", "门诊"), ("記錄", "记录"), ("診斷", "诊断"), ("珍断", "诊断"), ("處理", "处理"), ("從理", "处理"), ("整验", "检验"),
         ("醫囑", "医嘱"), ("處方", "处方"), ("醫師", "医师"), ("醫院", "医院"),
         ("劑量", "剂量"), ("驚厥", "惊厥"), ("癲癇", "癫痫"),
-        ("素往史", "既往史"), ("蕲物过敏史", "药物过敏史"), ("香认过敏史", "否认过敏史"),
-        ("注意奎项", "注意事项"), ("主意查项", "注意事项"), ("主意座项", "注意事项"), ("主意事项", "注意事项"),
-        ("健感宣教", "健康宣教"), ("不适辦诊", "不适随诊"), ("不适绣诊", "不适随诊"),
+        ("素往史", "既往史"), ("帮往史", "既往史"), ("蕲物过敏史", "药物过敏史"), ("药物过鳅史", "药物过敏史"),
+        ("香认过敏史", "否认过敏史"), ("香认过锹史", "否认过敏史"),
+        ("義助检查", "辅助检查"), ("推验 ", "检验 "),
+        ("注意奎项", "注意事项"), ("主意查项", "注意事项"), ("主意座项", "注意事项"), ("主意室项", "注意事项"), ("主意事项", "注意事项"),
+        ("健感宣教", "健康宣教"), ("健感宣義", "健康宣教"), ("不适辦诊", "不适随诊"), ("不适绣诊", "不适随诊"), ("不适辣诊", "不适随诊"),
         ("心情愉说", "心情愉悦"), ("肠鸣音无六进", "肠鸣音无亢进"), ("腹都平软", "腹部平软"),
         ("疾理征未引出", "病理征未引出"), ("疾姐征未引出", "病理征未引出"),
-        ("卫生股务中心", "卫生服务中心"), ("两肺未闻及于湿罗音", "两肺未闻及干湿罗音"),
+        ("卫生股务中心", "卫生服务中心"), ("卫生照务中心", "卫生服务中心"), ("两肺未闻及于湿罗音", "两肺未闻及干湿罗音"),
         ("氯硝西洋", "氯硝西泮"), ("劳拉西洋", "劳拉西泮"), ("地西洋", "地西泮"), ("奥沙西洋", "奥沙西泮"),
         ("有佐匹克隆", "右佐匹克隆"), ("瓶伏沙明", "氟伏沙明"), ("氣休沙明", "氟伏沙明"),
         ("喹晓平", "喹硫平"), ("隆硫平", "喹硫平"), ("隆碗平", "喹硫平"),
